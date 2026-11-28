@@ -1496,6 +1496,12 @@
     border-style: solid;
   }
 
+  /* Bridge the positioning gap so moving toward a handle never leaves the table hit area. */
+  .notes-richtext-table-handle::before {
+    @apply absolute -inset-1;
+    content: '';
+  }
+
   .notes-richtext-table-row-handle,
   .notes-richtext-table-table-handle {
     @apply w-6;

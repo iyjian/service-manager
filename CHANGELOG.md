@@ -2,6 +2,11 @@
 
 All notable changes to Service Manager are documented in this file. The newest releases are listed first.
 
+## [0.3.101] - 2026-11-28
+
+### Fixed
+- Fixed Note table action icons disappearing while moving the pointer from a cell toward an icon.
+
 ## [0.3.100] - 2026-10-25
 
 ### Fixed

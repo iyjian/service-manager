@@ -98,6 +98,11 @@ test('table presentation uses existing theme tokens and official resize and cell
   assert.match(tableCss, /\.selectedCell::after/);
   assert.match(tableCss, /\.column-resize-handle/);
   assert.match(tableCss, /\.resize-cursor/);
+  assert.match(
+    tableCss,
+    /\.notes-richtext-table-handle::before\s*\{\s*@apply absolute -inset-1;\s*content: '';/,
+    'handles keep a pointer hit area across the gap around the table',
+  );
   assert.match(tableCss, /h-10/);
   assert.match(tableCss, /bg-zinc-50 font-semibold/);
   assert.doesNotMatch(tableCss, /#[0-9a-f]{3,8}|rgba?\(/i);
