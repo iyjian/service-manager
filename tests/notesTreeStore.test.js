@@ -39,6 +39,49 @@ function createStore(initial) {
   return { backend, store: new NotesTreeStore(backend) };
 }
 
+function createIncrementalBackend(initial = MISSING) {
+  let persisted = initial;
+  let writeCount = 0;
+  let changeWriteCount = 0;
+  let writeFailure;
+  const deltas = [];
+  return {
+    read: async () => {
+      if (persisted === MISSING) throw Object.assign(new Error('missing tree'), { code: 'ENOENT' });
+      return clone(persisted);
+    },
+    write: async (snapshot) => {
+      persisted = clone(snapshot);
+      writeCount += 1;
+    },
+    writeChanges: async (delta) => {
+      if (writeFailure) {
+        const failure = writeFailure;
+        writeFailure = undefined;
+        throw failure;
+      }
+      const removed = new Set(delta.removedNoteIds);
+      const rows = (persisted === MISSING ? [] : persisted.nodes)
+        .map((candidate, position) => ({ ...clone(candidate), position }))
+        .filter(candidate => !removed.has(candidate.noteId));
+      for (const candidate of delta.upsertedNodes) {
+        const index = rows.findIndex(row => row.noteId === candidate.noteId);
+        if (index < 0) rows.push(clone(candidate));
+        else rows[index] = clone(candidate);
+      }
+      rows.sort((left, right) => left.position - right.position);
+      persisted = tree(rows.map(candidate => node(candidate.noteId, candidate.parentId, candidate.order)));
+      deltas.push(clone(delta));
+      changeWriteCount += 1;
+    },
+    persisted: () => persisted === MISSING ? undefined : clone(persisted),
+    deltas: () => clone(deltas),
+    failNextWrite: (error) => { writeFailure = error; },
+    get writeCount() { return writeCount; },
+    get changeWriteCount() { return changeWriteCount; },
+  };
+}
+
 function tree(nodes) {
   return { schemaVersion: NOTES_TREE_SCHEMA_VERSION, nodes };
 }
@@ -197,6 +240,48 @@ test('insert and move support sparse before-placement and canonical tree order',
   await assert.rejects(store.move('a', 'c'), /own descendant/);
   await assert.rejects(store.move('c', 'a', 'c'), /before itself/);
   assert.deepEqual(backend.persisted(), moved);
+});
+
+test('incremental persistence writes changed positions only, skips no-ops, and rolls back failed writes', async () => {
+  const backend = createIncrementalBackend();
+  const store = new NotesTreeStore(backend);
+  await store.load(['a', 'b', 'c']);
+  assert.equal(backend.writeCount, 1);
+  assert.equal(backend.changeWriteCount, 0);
+
+  await store.replaceSnapshot(store.snapshot(), ['a', 'b', 'c']);
+  assert.equal(backend.writeCount, 1);
+  assert.equal(backend.changeWriteCount, 0);
+
+  const moved = await store.move('c', null, 'a');
+  assert.deepEqual(backend.deltas(), [{
+    upsertedNodes: [
+      { ...node('c', null, 511), position: 0 },
+      { ...node('a', null, 1024), position: 1 },
+      { ...node('b', null, 2048), position: 2 },
+    ],
+    removedNoteIds: [],
+  }]);
+  assert.deepEqual(backend.persisted(), moved);
+  assert.equal(backend.writeCount, 1);
+
+  const removed = await store.removeIds(['c']);
+  assert.deepEqual(backend.deltas()[1], {
+    upsertedNodes: [
+      { ...node('a', null, 1024), position: 0 },
+      { ...node('b', null, 2048), position: 1 },
+    ],
+    removedNoteIds: ['c'],
+  });
+  assert.deepEqual(backend.persisted(), removed);
+
+  const durableBeforeFailure = backend.persisted();
+  const memoryBeforeFailure = store.snapshot();
+  backend.failNextWrite(new Error('simulated incremental failure'));
+  await assert.rejects(store.move('b', null, 'a'), /simulated incremental failure/);
+  assert.deepEqual(store.snapshot(), memoryBeforeFailure);
+  assert.deepEqual(backend.persisted(), durableBeforeFailure);
+  assert.equal(backend.changeWriteCount, 2);
 });
 
 test('insert and move enforce maximum depth for the complete moved subtree', async () => {

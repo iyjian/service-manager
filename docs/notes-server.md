@@ -24,7 +24,7 @@ After a desktop update, the first connection automatically upgrades an older sta
 
 After the first successful workspace load, searches, Note reads, and tree expansion use the isolated desktop cache without opening an SSH connection. The five-second/focus poll refreshes remote revisions. Reads serialize with cache updates so they cannot expose a partially applied workspace.
 
-Create, update, move, delete, and draft recovery send their operation directly to semantic server endpoints. A successful response contains the changed Notes, deletion records, and tree when needed; the client applies that result to its cache instead of comparing before/after workspace snapshots. The generic `/v1/transactions` endpoint remains only for the final atomic Trilium import.
+Create, update, move, delete, and draft recovery send their operation directly to semantic server endpoints. A successful response contains the changed Notes, deletion records, and tree when needed; the client applies only those changes to its cache instead of comparing or replacing the complete workspace. The server writes only the affected Note, tombstone, tree, and revision rows. The generic `/v1/transactions` endpoint remains only for the final atomic Trilium import.
 
 Every write requires a unique `requestId` and the current workspace `expectedRevision`. Updates also carry the editor's complete `expectedNote`; deletion carries the confirmed subtree IDs. The server validates and commits each operation atomically. A repeated request ID returns its recorded revision, replay marker, and saved semantic result instead of applying the operation twice; the client then reconciles the authoritative workspace and any matching drafts. If the original caller disappeared after a lost acknowledgment, a small completed-operation record retains the result until a matching retry consumes it, including across polling and restarts. Records from before semantic-result persistence fail closed for manual review rather than guessing an identity.
 
@@ -39,6 +39,12 @@ Before a write, the client durably stores its request. If the server commits but
 **Recover Drafts as Notes** retries unchanged bases and saves conflicts as separate `… (Conflict)` Notes, preserving both versions, including drafts whose original Note was deleted. Automatic save acknowledgments preserve selection, undo history, focus, and scroll position. Refreshes that overlap local edits are deferred.
 
 The service makes consistent daily SQLite backups and retains the newest seven daily files. Upgrade backups are separate. **Download Backup** creates and downloads a SQLite backup of the server database. Backup files contain private Note content and should be stored privately. To restore manually, stop the user service, retain the current database, copy the selected backup to `data/notes.sqlite3`, remove stale WAL/SHM files only while stopped, and restart the service. Client identity and revision checks protect stale clients; reopen the workspace and resolve retained drafts after a restore.
+
+## Schema v2 migration and storage
+
+Schema v2 stores Notes, tombstones, tree nodes, workspace metadata, and request results in separate tables with stable positions. It replaces the schema-v1 single workspace JSON row. On the first startup of the new server, the server creates an upgrade backup, validates the legacy workspace, migrates all records in one transaction, verifies the complete result, and then removes the old table. The existing instance ID, revision, hierarchy, and request results are preserved. A failed migration leaves the original database intact and can be retried after repair. Reopening an already migrated database performs no second migration.
+
+After migration, normal semantic writes update only affected records and preserve logical Note order across restarts. Full workspace reads remain available for initial connection and recovery, but they are not used as the normal per-Note write format. Rolling back to a pre-v2 server requires restoring the upgrade backup created before migration.
 
 ## S3 settings, assets, and sharing
 
@@ -58,4 +64,4 @@ Use Node.js 24 LTS for development. `pnpm build` compiles the independent Common
 
 `pnpm test` runs the Electron application tests and `test:notes-server` under Node.js 24. `better-sqlite3` is a native dependency; the shell Node ABI can differ from Electron's ABI. Use `scripts/run-electron-tests.cjs` for focused main-process tests after the normal Electron preparation step.
 
-The API is versioned at `/v1`, requires Bearer authentication, and has bounded request sizes and timeouts. Endpoints include health, workspace, search, semantic Note operations, deletion preview, Trilium transactions, Vault, and backups. Existing schema-v1 server databases, request IDs, hierarchy, and backups remain compatible. Future schema-changing deployments must explicitly provide migration and rollback behavior.
+The API is versioned at `/v1`, requires Bearer authentication, and has bounded request sizes and timeouts. Endpoints include health, workspace, search, semantic Note operations, deletion preview, Trilium transactions, Vault, and backups. Schema-v1 server databases are migrated automatically as described above; request IDs, hierarchy, and backups remain compatible. Future schema-changing deployments must explicitly provide migration and rollback behavior.

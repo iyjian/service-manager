@@ -17,7 +17,14 @@ import {
 import { NotesTreeStore } from '../main/notes/notesTreeStore';
 import type { Note, NoteDraftRecoveryInput, NotesTreeSnapshot } from '../shared/types';
 import { EMPTY_RICH_TEXT_CONTENT } from '../shared/noteRichText';
-import { validateWorkspace, object, fail, type ServerWorkspace } from '../main/notesServer/workspace';
+import {
+  validateWorkspace,
+  validateWorkspaceStructure,
+  object,
+  fail,
+  type ServerWorkspace,
+  type ServerWorkspaceContent,
+} from '../main/notesServer/workspace';
 
 const MAX_BYTES = 128 * 1024 * 1024;
 const SEMANTIC_ROUTES = new Set([
@@ -28,7 +35,7 @@ const SEMANTIC_ROUTES = new Set([
   '/v1/notes/recover-drafts',
 ]);
 
-type WorkspaceContent = Pick<ServerWorkspace, 'notes' | 'tombstones' | 'tree'>;
+type WorkspaceContent = ServerWorkspaceContent;
 interface WorkspaceChanges {
   upsertedNotes: Note[];
   deletedIds: string[];
@@ -39,6 +46,301 @@ interface SemanticResult {
   next: WorkspaceContent;
   changes: WorkspaceChanges;
   result?: unknown;
+}
+interface StoredRequest {
+  id: string;
+  hash: string;
+  revision: number;
+  result: string | null;
+}
+interface Positioned<T> {
+  value: T;
+  position: number;
+}
+interface PositionUpdate {
+  id: string;
+  position: number;
+}
+type TreeNode = NotesTreeSnapshot['nodes'][number];
+interface WorkspaceDiff {
+  upsertedNotes: Array<Positioned<Note>>;
+  notePositions: PositionUpdate[];
+  deletedNoteIds: string[];
+  upsertedTombstones: Array<Positioned<NoteTombstone>>;
+  tombstonePositions: PositionUpdate[];
+  deletedTombstoneIds: string[];
+  upsertedTree: Array<TreeNode & { position: number }>;
+  deletedTreeIds: string[];
+}
+
+function tableExists(db: DatabaseSync, name: string): boolean {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+}
+
+function createV2Schema(db: DatabaseSync): void {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS notes (id TEXT PRIMARY KEY, data TEXT NOT NULL, position INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS tombstones (id TEXT PRIMARY KEY, deleted_at TEXT NOT NULL, position INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS tree (
+      note_id TEXT PRIMARY KEY, parent_id TEXT, sort_order INTEGER NOT NULL, position INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS meta (
+      id INTEGER PRIMARY KEY CHECK(id=1), instance_id TEXT NOT NULL, revision INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS requests (
+      id TEXT PRIMARY KEY, hash TEXT NOT NULL, revision INTEGER NOT NULL, result TEXT
+    );
+  `);
+  const requestColumns = db.prepare('PRAGMA table_info(requests)').all() as Array<{ name?: string }>;
+  if (!requestColumns.some(column => column.name === 'result')) {
+    db.exec('ALTER TABLE requests ADD COLUMN result TEXT');
+  }
+}
+
+function workspaceWithMetadata(raw: Record<string, any>, content: WorkspaceContent): ServerWorkspace {
+  if (typeof raw.instanceId !== 'string' || !raw.instanceId
+    || !Number.isSafeInteger(raw.revision) || raw.revision < 0) throw new Error('Invalid workspace metadata.');
+  return { instanceId: raw.instanceId, revision: raw.revision, ...content };
+}
+
+function readV2Workspace(db: DatabaseSync): ServerWorkspace {
+  const meta = db.prepare('SELECT instance_id, revision FROM meta WHERE id=1').get();
+  if (!meta) throw new Error('Notes workspace metadata is missing.');
+  const notes = (db.prepare('SELECT id, data FROM notes ORDER BY position').all() as Array<{ id: unknown; data: unknown }>)
+    .map(row => {
+      const note = JSON.parse(String(row.data)) as Note;
+      if (note.id !== row.id) throw new Error('Stored Note ID does not match its row.');
+      return note;
+    });
+  const tombstones = (db.prepare('SELECT id, deleted_at FROM tombstones ORDER BY position').all() as Array<Record<string, unknown>>)
+    .map(row => ({ id: String(row.id), deletedAt: String(row.deleted_at) }));
+  const nodes = (db.prepare('SELECT note_id, parent_id, sort_order FROM tree ORDER BY position').all() as Array<Record<string, unknown>>)
+    .map(row => ({
+      noteId: String(row.note_id),
+      parentId: row.parent_id === null ? null : String(row.parent_id),
+      order: Number(row.sort_order),
+    }));
+  return workspaceWithMetadata(
+    { instanceId: meta.instance_id, revision: Number(meta.revision) },
+    { notes, tombstones, tree: { schemaVersion: 1, nodes } },
+  );
+}
+
+async function loadV2Workspace(db: DatabaseSync): Promise<ServerWorkspace> {
+  const raw = readV2Workspace(db);
+  const content = await validateWorkspace(raw);
+  return workspaceWithMetadata(raw, content);
+}
+
+function readRequests(db: DatabaseSync): StoredRequest[] {
+  if (!tableExists(db, 'requests')) return [];
+  const columns = db.prepare('PRAGMA table_info(requests)').all() as Array<{ name?: string }>;
+  const hasResult = columns.some(column => column.name === 'result');
+  const rows = db.prepare(`SELECT id, hash, revision${hasResult ? ', result' : ''} FROM requests ORDER BY id`).all();
+  return rows.map((row: Record<string, unknown>) => ({
+    id: String(row.id),
+    hash: String(row.hash),
+    revision: Number(row.revision),
+    result: !hasResult || row.result === null ? null : String(row.result),
+  }));
+}
+
+async function migrateV1Workspace(db: DatabaseSync): Promise<ServerWorkspace> {
+  const row = db.prepare('SELECT data FROM workspace WHERE id=1').get();
+  if (!row) throw new Error('Legacy Notes workspace is missing.');
+  const legacy = object(JSON.parse(String(row.data)));
+  const expected = workspaceWithMetadata(legacy, await validateWorkspace(legacy));
+  const previousRequests = readRequests(db);
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    createV2Schema(db);
+    const insertNote = db.prepare('INSERT INTO notes (id, data, position) VALUES(?,?,?)');
+    expected.notes.forEach((note, position) => insertNote.run(note.id, JSON.stringify(note), position));
+    const insertTombstone = db.prepare('INSERT INTO tombstones (id, deleted_at, position) VALUES(?,?,?)');
+    expected.tombstones.forEach((tombstone, position) => insertTombstone.run(tombstone.id, tombstone.deletedAt, position));
+    const insertTree = db.prepare('INSERT INTO tree (note_id, parent_id, sort_order, position) VALUES(?,?,?,?)');
+    expected.tree.nodes.forEach((node, position) => insertTree.run(node.noteId, node.parentId, node.order, position));
+    db.prepare('INSERT INTO meta (id, instance_id, revision) VALUES(1,?,?)').run(expected.instanceId, expected.revision);
+    db.exec('PRAGMA user_version=2');
+
+    const stored = readV2Workspace(db);
+    const migrated = workspaceWithMetadata(stored, await validateWorkspace(stored));
+    if (migrated.notes.length !== expected.notes.length
+      || migrated.tombstones.length !== expected.tombstones.length
+      || migrated.tree.nodes.length !== expected.tree.nodes.length
+      || !isDeepStrictEqual(migrated, expected)
+      || !isDeepStrictEqual(readRequests(db), previousRequests)) {
+      throw new Error('Notes workspace migration verification failed.');
+    }
+    db.exec('DROP TABLE workspace');
+    db.exec('COMMIT');
+    return migrated;
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+async function initializeWorkspace(
+  db: DatabaseSync,
+  createUpgradeBackup: () => Promise<string>,
+): Promise<ServerWorkspace> {
+  const schema = Number(db.prepare('PRAGMA user_version').get()?.user_version);
+  if (schema > 2 || schema < 0) throw new Error('Unsupported database schema.');
+  const hasLegacyWorkspace = tableExists(db, 'workspace');
+  if (schema < 2 && (schema === 1 || hasLegacyWorkspace)) {
+    await createUpgradeBackup();
+    return migrateV1Workspace(db);
+  }
+  if (schema === 2) return loadV2Workspace(db);
+  if (schema !== 0 || hasLegacyWorkspace) throw new Error('Unsupported database schema.');
+
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    createV2Schema(db);
+    db.prepare('INSERT INTO meta (id, instance_id, revision) VALUES(1,?,0)').run(randomUUID());
+    db.exec('PRAGMA user_version=2');
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  return loadV2Workspace(db);
+}
+
+function positionDiff<T extends { id: string }>(
+  before: readonly T[],
+  next: readonly T[],
+  upserted: readonly T[],
+): { upserted: Array<Positioned<T>>; positions: PositionUpdate[] } {
+  const previousPositions = new Map(before.map((item, position) => [item.id, position]));
+  const upsertedIds = new Set(upserted.map(item => item.id));
+  const positionedUpserts: Array<Positioned<T>> = [];
+  const positions: PositionUpdate[] = [];
+  next.forEach((item, position) => {
+    if (upsertedIds.has(item.id)) positionedUpserts.push({ value: item, position });
+    else if (previousPositions.get(item.id) !== position) positions.push({ id: item.id, position });
+  });
+  return { upserted: positionedUpserts, positions };
+}
+
+function diffTree(before: NotesTreeSnapshot, next: NotesTreeSnapshot): Pick<WorkspaceDiff, 'upsertedTree' | 'deletedTreeIds'> {
+  const previousTree = new Map(before.nodes.map((node, position) => [node.noteId, { node, position }]));
+  const nextTree = new Set(next.nodes.map(node => node.noteId));
+  const upsertedTree = next.nodes.flatMap((node, position) => {
+    const previous = previousTree.get(node.noteId);
+    return previous && previous.position === position && isDeepStrictEqual(previous.node, node)
+      ? []
+      : [{ ...node, position }];
+  });
+  const deletedTreeIds = before.nodes.filter(node => !nextTree.has(node.noteId)).map(node => node.noteId);
+  return { upsertedTree, deletedTreeIds };
+}
+
+function diffWorkspace(before: ServerWorkspace, next: WorkspaceContent): WorkspaceDiff {
+  const previousNotes = new Map(before.notes.map(note => [note.id, note]));
+  const nextNotes = new Map(next.notes.map(note => [note.id, note]));
+  const changedNotes = next.notes.filter(note => !isDeepStrictEqual(previousNotes.get(note.id), note));
+  const deletedNoteIds = before.notes.filter(note => !nextNotes.has(note.id)).map(note => note.id);
+
+  const previousTombstones = new Map(before.tombstones.map(tombstone => [tombstone.id, tombstone]));
+  const nextTombstones = new Map(next.tombstones.map(tombstone => [tombstone.id, tombstone]));
+  const changedTombstones = next.tombstones.filter(tombstone =>
+    previousTombstones.get(tombstone.id)?.deletedAt !== tombstone.deletedAt);
+  const deletedTombstoneIds = before.tombstones.filter(tombstone => !nextTombstones.has(tombstone.id)).map(tombstone => tombstone.id);
+  const notes = positionDiff(before.notes, next.notes, changedNotes);
+  const tombstones = positionDiff(before.tombstones, next.tombstones, changedTombstones);
+  return {
+    upsertedNotes: notes.upserted, notePositions: notes.positions, deletedNoteIds,
+    upsertedTombstones: tombstones.upserted, tombstonePositions: tombstones.positions, deletedTombstoneIds,
+    ...diffTree(before.tree, next.tree),
+  };
+}
+
+function semanticWorkspaceDiff(before: ServerWorkspace, next: WorkspaceContent, changes: WorkspaceChanges): WorkspaceDiff {
+  const notes = positionDiff(before.notes, next.notes, changes.upsertedNotes);
+  const tombstones = positionDiff(before.tombstones, next.tombstones, changes.tombstones);
+  return {
+    upsertedNotes: notes.upserted, notePositions: notes.positions, deletedNoteIds: changes.deletedIds,
+    upsertedTombstones: tombstones.upserted, tombstonePositions: tombstones.positions, deletedTombstoneIds: [],
+    ...(changes.tree ? diffTree(before.tree, changes.tree) : { upsertedTree: [], deletedTreeIds: [] }),
+  };
+}
+
+function jsonBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value));
+}
+
+function treeNodeValue(node: TreeNode & { position?: number }): TreeNode {
+  const { position, ...value } = node;
+  void position;
+  return value;
+}
+
+function treeNodeBytes(node: TreeNode & { position?: number }): number {
+  return jsonBytes(treeNodeValue(node));
+}
+
+function nextWorkspaceBytes(
+  currentBytes: number,
+  before: ServerWorkspace,
+  updated: ServerWorkspace,
+  diff: WorkspaceDiff,
+  notesById: ReadonlyMap<string, Note>,
+  tombstonesById: ReadonlyMap<string, NoteTombstone>,
+  treeById: ReadonlyMap<string, TreeNode>,
+): number {
+  let bytes = currentBytes + String(updated.revision).length - String(before.revision).length;
+  const commas = (count: number): number => Math.max(0, count - 1);
+  bytes += commas(updated.notes.length) - commas(before.notes.length)
+    + commas(updated.tombstones.length) - commas(before.tombstones.length)
+    + commas(updated.tree.nodes.length) - commas(before.tree.nodes.length);
+
+  for (const id of diff.deletedNoteIds) bytes -= jsonBytes(notesById.get(id)!);
+  for (const { value: note } of diff.upsertedNotes) {
+    const previous = notesById.get(note.id);
+    if (previous) bytes -= jsonBytes(previous);
+    bytes += jsonBytes(note);
+  }
+  for (const id of diff.deletedTombstoneIds) bytes -= jsonBytes(tombstonesById.get(id)!);
+  for (const { value: tombstone } of diff.upsertedTombstones) {
+    const previous = tombstonesById.get(tombstone.id);
+    if (previous) bytes -= jsonBytes(previous);
+    bytes += jsonBytes(tombstone);
+  }
+  for (const id of diff.deletedTreeIds) bytes -= treeNodeBytes(treeById.get(id)!);
+  for (const node of diff.upsertedTree) {
+    const previous = treeById.get(node.noteId);
+    if (previous) bytes -= treeNodeBytes(previous);
+    bytes += treeNodeBytes(node);
+  }
+  return bytes;
+}
+
+function writeWorkspaceDiff(db: DatabaseSync, diff: WorkspaceDiff): void {
+  const deleteTree = db.prepare('DELETE FROM tree WHERE note_id=?');
+  for (const id of diff.deletedTreeIds) deleteTree.run(id);
+  const deleteNote = db.prepare('DELETE FROM notes WHERE id=?');
+  for (const id of diff.deletedNoteIds) deleteNote.run(id);
+  const deleteTombstone = db.prepare('DELETE FROM tombstones WHERE id=?');
+  for (const id of diff.deletedTombstoneIds) deleteTombstone.run(id);
+
+  const updateNotePosition = db.prepare('UPDATE notes SET position=? WHERE id=?');
+  for (const update of diff.notePositions) updateNotePosition.run(update.position, update.id);
+  const updateTombstonePosition = db.prepare('UPDATE tombstones SET position=? WHERE id=?');
+  for (const update of diff.tombstonePositions) updateTombstonePosition.run(update.position, update.id);
+
+  const upsertNote = db.prepare(`INSERT INTO notes (id, data, position) VALUES(?,?,?)
+    ON CONFLICT(id) DO UPDATE SET data=excluded.data, position=excluded.position`);
+  for (const { value: note, position } of diff.upsertedNotes) upsertNote.run(note.id, JSON.stringify(note), position);
+  const upsertTombstone = db.prepare(`INSERT INTO tombstones (id, deleted_at, position) VALUES(?,?,?)
+    ON CONFLICT(id) DO UPDATE SET deleted_at=excluded.deleted_at, position=excluded.position`);
+  for (const { value: tombstone, position } of diff.upsertedTombstones) {
+    upsertTombstone.run(tombstone.id, tombstone.deletedAt, position);
+  }
+  const upsertTree = db.prepare(`INSERT INTO tree (note_id, parent_id, sort_order, position) VALUES(?,?,?,?)
+    ON CONFLICT(note_id) DO UPDATE SET parent_id=excluded.parent_id, sort_order=excluded.sort_order, position=excluded.position`);
+  for (const node of diff.upsertedTree) upsertTree.run(node.noteId, node.parentId, node.order, node.position);
 }
 
 async function body(req: IncomingMessage, limit = MAX_BYTES): Promise<any> {
@@ -184,7 +486,7 @@ async function applySemanticOperation(
     return fail(404, 'Endpoint not found.');
   }
 
-  const next = await validateWorkspace({ notes, tombstones, tree });
+  const next = validateWorkspaceStructure({ notes, tombstones, tree });
   return {
     next,
     changes: {
@@ -201,27 +503,9 @@ export async function startNotesServer(options: { directory: string; token: stri
   if (!/^[a-f0-9]{64}$/.test(options.token)) throw new Error('Invalid server token.');
   await fs.mkdir(options.directory, { recursive: true, mode: 0o700 });
   const databasePath = path.join(options.directory, 'notes.sqlite3');
-  const db = new DatabaseSync(databasePath);
-  const schema = Number(db.prepare('PRAGMA user_version').get()?.user_version);
-  if (schema > 1) { db.close(); throw new Error('Unsupported database schema.'); }
-  db.exec('PRAGMA user_version=1; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;');
-  db.exec('CREATE TABLE IF NOT EXISTS workspace (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL); CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, hash TEXT NOT NULL, revision INTEGER NOT NULL);');
-  const requestColumns = db.prepare('PRAGMA table_info(requests)').all() as Array<{ name?: string }>;
-  if (!requestColumns.some(column => column.name === 'result')) {
-    db.exec('ALTER TABLE requests ADD COLUMN result TEXT');
-  }
-  if (!db.prepare('SELECT id FROM workspace').get()) {
-    db.prepare('INSERT INTO workspace VALUES(1,?)').run(JSON.stringify({
-      instanceId: randomUUID(), revision: 0, notes: [], tombstones: [], tree: { schemaVersion: 1, nodes: [] },
-    }));
-  }
-  const vault = await createVaultDatabase(db, options.directory).catch(error => { db.close(); throw error; });
-  await fs.chmod(databasePath, 0o600);
-  let state: ServerWorkspace = JSON.parse(String(db.prepare('SELECT data FROM workspace WHERE id=1').get()!.data));
-  await validateWorkspace(state);
-  let notesById = new Map(state.notes.map(note => [note.id, note]));
   const backups = path.join(options.directory, 'backups');
   await fs.mkdir(backups, { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(databasePath);
   let backupQueue = Promise.resolve('');
   const makeBackup = (upgrade = false): Promise<string> => {
     const work = backupQueue.then(async () => {
@@ -235,9 +519,24 @@ export async function startNotesServer(options: { directory: string; token: stri
     backupQueue = work.catch(() => '');
     return work;
   };
+
+  let state: ServerWorkspace;
+  try {
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;');
+    state = await initializeWorkspace(db, () => makeBackup(true));
+    await fs.chmod(databasePath, 0o600);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+  const vault = await createVaultDatabase(db, options.directory).catch(error => { db.close(); throw error; });
+  const notesById = new Map(state.notes.map(note => [note.id, note]));
+  const tombstonesById = new Map(state.tombstones.map(tombstone => [tombstone.id, tombstone]));
+  const treeById = new Map(state.tree.nodes.map(node => [node.noteId, node]));
+  let workspaceBytes = jsonBytes(state);
+  await makeBackup();
   const timer = setInterval(() => { void makeBackup().catch(() => undefined); }, 24 * 60 * 60 * 1000);
   timer.unref();
-  await makeBackup();
   let queue = Promise.resolve();
   const server = createServer((req, res) => {
     const run = async (): Promise<void> => {
@@ -300,6 +599,7 @@ export async function startNotesServer(options: { directory: string; token: stri
 
       let next: WorkspaceContent;
       let response: Record<string, unknown> = {};
+      let diff: WorkspaceDiff;
       try {
         if (url.pathname === '/v1/transactions') {
           if (!Array.isArray(input.upserts) || !Array.isArray(input.deletedIds)
@@ -308,14 +608,19 @@ export async function startNotesServer(options: { directory: string; token: stri
             || new Set(input.deletedIds).size !== input.deletedIds.length) return fail(400, 'Invalid transaction.');
           const notes = new Map(state.notes.map(note => [note.id, note]));
           for (const id of input.deletedIds) notes.delete(id);
-          for (const note of input.upserts) notes.set(normalizeNoteSnapshot(note).id, normalizeNoteSnapshot(note));
+          for (const value of input.upserts) {
+            const note = normalizeNoteSnapshot(value);
+            notes.set(note.id, note);
+          }
           next = await validateWorkspace({
             notes: [...notes.values()], tombstones: input.tombstones ?? state.tombstones, tree: input.tree ?? state.tree,
           });
+          diff = diffWorkspace(state, next);
         } else {
           const semantic = await applySemanticOperation(state, url.pathname, input);
           next = semantic.next;
           response = { changes: semantic.changes, ...(semantic.result === undefined ? {} : { result: semantic.result }) };
+          diff = semanticWorkspaceDiff(state, next, semantic.changes);
         }
       } catch (error) {
         if ((error as { status?: number }).status) throw error;
@@ -323,11 +628,15 @@ export async function startNotesServer(options: { directory: string; token: stri
         return fail(400, 'The Notes operation is invalid or no longer applicable.');
       }
       const updated = { ...next, instanceId: state.instanceId, revision: state.revision + 1 };
-      const data = JSON.stringify(updated);
-      if (Buffer.byteLength(data) > MAX_BYTES) return fail(413, 'Workspace too large.');
+      const nextBytes = nextWorkspaceBytes(workspaceBytes, state, updated, diff, notesById, tombstonesById, treeById);
+      if (nextBytes > MAX_BYTES) return fail(413, 'Workspace too large.');
       db.exec('BEGIN IMMEDIATE');
       try {
-        db.prepare('UPDATE workspace SET data=? WHERE id=1').run(data);
+        writeWorkspaceDiff(db, diff);
+        const meta = db.prepare('UPDATE meta SET revision=? WHERE id=1 AND revision=? AND instance_id=?').run(
+          updated.revision, state.revision, state.instanceId,
+        );
+        if (Number(meta.changes) !== 1) return fail(409, 'Workspace changed. Reload and resolve the conflict.');
         db.prepare('INSERT INTO requests (id, hash, revision, result) VALUES(?,?,?,?)').run(
           input.requestId,
           hash,
@@ -336,9 +645,18 @@ export async function startNotesServer(options: { directory: string; token: stri
         );
         db.prepare('DELETE FROM requests WHERE revision < ?').run(updated.revision - 10_000);
         db.exec('COMMIT');
-      } catch (error) { db.exec('ROLLBACK'); throw error; }
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
       state = updated;
-      notesById = new Map(state.notes.map(note => [note.id, note]));
+      workspaceBytes = nextBytes;
+      for (const id of diff.deletedNoteIds) notesById.delete(id);
+      for (const { value: note } of diff.upsertedNotes) notesById.set(note.id, note);
+      for (const id of diff.deletedTombstoneIds) tombstonesById.delete(id);
+      for (const { value: tombstone } of diff.upsertedTombstones) tombstonesById.set(tombstone.id, tombstone);
+      for (const id of diff.deletedTreeIds) treeById.delete(id);
+      for (const node of diff.upsertedTree) treeById.set(node.noteId, treeNodeValue(node));
       send(res, { ...response, revision: updated.revision, instanceId: state.instanceId });
     };
     const work = queue.then(run);

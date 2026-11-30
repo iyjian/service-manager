@@ -17,10 +17,20 @@ export interface NotesTreeSnapshot {
   nodes: NotesTreeNode[];
 }
 
+export interface PositionedNotesTreeNode extends NotesTreeNode {
+  position: number;
+}
+
+export interface NotesTreeChanges {
+  upsertedNodes: PositionedNotesTreeNode[];
+  removedNoteIds: string[];
+}
+
 /** Persistence adapter; tree validation and repair remain shared. */
 export interface NotesTreeBackend {
   read(): Promise<unknown>;
   write(snapshot: NotesTreeSnapshot): Promise<void>;
+  writeChanges?(changes: NotesTreeChanges): Promise<void>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -331,7 +341,9 @@ export class NotesTreeStore {
       }
 
       const repaired = repairSnapshot(storedNodes, normalizedActiveIds);
-      if (missing || !snapshotsEqual(storedNodes, repaired)) await this.persist(repaired);
+      if (missing || !snapshotsEqual(storedNodes, repaired)) {
+        await this.persist(repaired, storedNodes, missing);
+      }
       this.nodes = repaired.map(cloneNode);
       return cloneSnapshot(this.nodes);
     });
@@ -489,7 +501,31 @@ export class NotesTreeStore {
 
   }
 
-  private async persist(nodes: readonly NotesTreeNode[]): Promise<void> {
-    await this.backend.write(cloneSnapshot(nodes));
+  private async persist(
+    nodes: readonly NotesTreeNode[],
+    current: readonly NotesTreeNode[] = this.nodes,
+    forceFullWrite = false,
+  ): Promise<void> {
+    if (!forceFullWrite && snapshotsEqual(current, nodes)) return;
+    const currentIds = new Set(current.map(node => node.noteId));
+    if (forceFullWrite || !this.backend.writeChanges || currentIds.size !== current.length) {
+      await this.backend.write(cloneSnapshot(nodes));
+      return;
+    }
+
+    const previous = new Map(current.map((node, position) => [node.noteId, { node, position }]));
+    const nextIds = new Set(nodes.map(node => node.noteId));
+    const upsertedNodes = nodes.flatMap((node, position) => {
+      const old = previous.get(node.noteId);
+      if (old && old.position === position
+        && old.node.parentId === node.parentId && old.node.order === node.order) return [];
+      return [{ ...cloneNode(node), position }];
+    });
+    const removedNoteIds = current
+      .filter(node => !nextIds.has(node.noteId))
+      .map(node => node.noteId)
+      .sort(compareText);
+    if (upsertedNodes.length === 0 && removedNoteIds.length === 0) return;
+    await this.backend.writeChanges({ upsertedNodes, removedNoteIds });
   }
 }

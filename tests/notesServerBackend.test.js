@@ -168,6 +168,90 @@ test('semantic create, update, move and delete commit remotely and update the lo
  assert.ok(f.writes().every(call => typeof call.body.requestId === 'string' && call.body.requestId.length > 0));
 });
 
+test('normal semantic commits use incremental Note and tree writes without full workspace snapshots', async t => {
+ const f = await fixture(t); await f.backend.run(async () => undefined);
+ let noteApplies = 0, treeApplies = 0, fullApplies = 0;
+ const applyChanges = f.backend.store.applyChanges.bind(f.backend.store);
+ f.backend.store.applyChanges = async changes => { noteApplies++; return applyChanges(changes); };
+ const writeChanges = f.backend.tree.backend.writeChanges;
+ f.backend.tree.backend.writeChanges = async changes => { treeApplies++; return writeChanges(changes); };
+ f.backend.coordinator.replace = async () => { fullApplies++; throw new Error('Unexpected full workspace apply'); };
+ f.backend.snapshot = () => { throw new Error('Semantic commit unexpectedly snapshots all notes'); };
+ const untouchedBefore = f.backend.store.database.prepare('SELECT data FROM notes WHERE id = ?').get('one');
+
+ const created = await f.backend.create({ parentId: 'one' });
+ const edited = await f.backend.update(created.id, created, draft('incremental edit', 'Child'));
+ await f.backend.move({ noteId: created.id, parentId: null, beforeNoteId: 'one' });
+ await f.backend.view.set(created.id, true, f.backend.store.listIds());
+ const deleted = await f.backend.delete({ id: created.id, expectedIds: [created.id] });
+
+ assert.equal(deleted.status, 'deleted');
+ assert.equal(noteApplies, 4); assert.equal(treeApplies, 3); assert.equal(fullApplies, 0);
+ assert.equal(edited.content, 'incremental edit'); assert.equal(f.backend.store.get(created.id), undefined);
+ assert.equal(f.backend.store.exportTombstones().filter(item => item.id === created.id).length, 1);
+ assert.equal(f.backend.view.snapshot().expandedNoteIds.includes(created.id), false);
+ assert.equal(f.backend.status().revision, 5); assert.equal(f.backend.status().pendingRequests, 0);
+ assert.deepEqual(f.backend.store.database.prepare('SELECT data FROM notes WHERE id = ?').get('one'), untouchedBefore);
+});
+
+test('a failed incremental apply keeps the pending request and replay still performs a full recovery', async t => {
+ const f = await fixture(t); await f.backend.run(async () => undefined);
+ const applyChanges = f.backend.store.applyChanges.bind(f.backend.store);
+ f.backend.store.applyChanges = async () => { throw new Error('incremental cache interrupted'); };
+ await assert.rejects(f.backend.update('one', note, draft('committed for replay')), /incremental cache interrupted/);
+ assert.equal(f.state().revision, 2); assert.equal(f.state().notes[0].content, 'committed for replay');
+ assert.equal(f.backend.store.get('one').content, 'original');
+ assert.equal(f.backend.status().pendingRequests, 1); assert.equal(f.backend.status().pendingDrafts, 1);
+
+ f.backend.store.applyChanges = applyChanges;
+ let fullApplies = 0, workspaceReads = 0;
+ const replace = f.backend.coordinator.replace.bind(f.backend.coordinator);
+ f.backend.coordinator.replace = async state => { fullApplies++; return replace(state); };
+ const api = f.deployment.api;
+ f.deployment.api = async (route, body) => {
+  if (route === '/v1/workspace') workspaceReads++;
+  return api(route, body);
+ };
+ await f.backend.run(async () => undefined, false, true);
+ assert.equal(fullApplies, 1); assert.equal(workspaceReads, 1);
+ assert.equal(f.backend.store.get('one').content, 'committed for replay');
+ assert.equal(f.backend.status().revision, 2); assert.equal(f.backend.status().pendingRequests, 0);
+ assert.equal(f.backend.status().pendingDrafts, 0);
+});
+
+test('delete replay retries view cleanup even when the full workspace apply is a no-op', async t => {
+ const f = await fixture(t); await f.backend.run(async () => undefined);
+ const created = await f.backend.create({ parentId: 'one' });
+ await f.backend.view.set(created.id, true, f.backend.store.listIds());
+ const input = { id: created.id, expectedIds: [created.id] };
+ let viewCalls = 0;
+ const replaceActiveIds = f.backend.view.replaceActiveIds.bind(f.backend.view);
+ f.backend.view.replaceActiveIds = async activeIds => {
+  viewCalls++;
+  if (viewCalls === 1) throw new Error('view cleanup interrupted');
+  return replaceActiveIds(activeIds);
+ };
+ await assert.rejects(f.backend.delete(input), /view cleanup interrupted/);
+ assert.equal(f.backend.store.get(created.id), undefined);
+ assert.equal(f.backend.tree.get(created.id), undefined);
+ assert.deepEqual(f.backend.view.snapshot().expandedNoteIds, ['one', created.id].sort());
+ assert.equal(f.backend.status().pendingRequests, 1);
+
+ let noteReplacements = 0, treeReplacements = 0;
+ const replaceSnapshot = f.backend.store.replaceSnapshot.bind(f.backend.store);
+ f.backend.store.replaceSnapshot = async (...args) => { noteReplacements++; return replaceSnapshot(...args); };
+ const replaceTree = f.backend.tree.replaceSnapshot.bind(f.backend.tree);
+ f.backend.tree.replaceSnapshot = async (...args) => { treeReplacements++; return replaceTree(...args); };
+ await f.backend.run(async () => undefined, false, true);
+
+ assert.equal(noteReplacements, 0); assert.equal(treeReplacements, 0);
+ assert.equal(viewCalls, 2);
+ assert.deepEqual(f.backend.view.snapshot().expandedNoteIds, ['one']);
+ assert.equal(f.backend.status().pendingRequests, 0); assert.equal(f.backend.status().revision, 3);
+ const directory = path.join(f.root, 'notes-server-cache', f.settings.identity);
+ await assert.rejects(readFile(path.join(directory, 'pending.json'), 'utf8'), /ENOENT/);
+});
+
 test('create accepts a committed Note change when result metadata is missing', async t => {
  const f = await fixture(t); await f.backend.run(async () => undefined);
  const api = f.deployment.api;

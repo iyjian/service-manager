@@ -2,6 +2,12 @@
 
 All notable changes to Service Manager are documented in this file. The newest releases are listed first.
 
+## [0.3.104] - 2026-11-30
+
+### Changed
+- Notes Server now automatically backs up and migrates existing databases to a normalized schema on startup. Failed migrations leave the original database intact for repair and retry.
+- Note and tree writes now update only affected records on the server and in the desktop cache, avoiding full-workspace serialization and replacement during ordinary CRUD operations.
+
 ## [0.3.103] - 2026-11-30
 
 ### Fixed

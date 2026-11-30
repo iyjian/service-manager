@@ -194,6 +194,7 @@ export class RemoteNotesBackend {
       tombstones: validated.tombstones,
       tree: validated.tree,
     });
+    await this.view.replaceActiveIds(this.store.listIds());
   }
 
   private pendingPath(): string { return path.join(this.directory, 'pending.json'); }
@@ -335,7 +336,11 @@ export class RemoteNotesBackend {
     input: Record<string, unknown>,
     complete?: (response: CommitResponse<T>) => Promise<void>,
   ): Promise<CommitResponse<T>> {
-    const before = this.snapshot();
+    const before = {
+      instanceId: this.current?.instanceId ?? this.deployment.settings.instanceId ?? '',
+      revision: this.current?.revision ?? 0,
+      tree: this.tree.snapshot(),
+    };
     const payload = { ...input, requestId: randomUUID(), expectedRevision: before.revision };
     const pending: PendingRequest = { route, payload };
     await this.atomic('pending.json', pending);
@@ -353,23 +358,10 @@ export class RemoteNotesBackend {
         const changes = response.changes;
         if (!Array.isArray(changes.upsertedNotes) || !Array.isArray(changes.deletedIds)
           || !Array.isArray(changes.tombstones)) throw new Error('Invalid commit changes.');
-        const notes = new Map(before.notes.map(note => [note.id, note]));
-        for (const id of changes.deletedIds) {
-          if (typeof id !== 'string') throw new Error('Invalid commit deletion.');
-          notes.delete(id);
-        }
-        for (const value of changes.upsertedNotes) {
-          const note = normalizeNoteSnapshot(value);
-          notes.set(note.id, note);
-        }
-        const next: RemoteWorkspace = {
-          instanceId: response.instanceId,
-          revision: response.revision,
-          notes: [...notes.values()],
-          tombstones: [...before.tombstones, ...changes.tombstones],
-          tree: changes.tree ?? before.tree,
-        };
-        await this.apply(next);
+        await this.store.applyChanges(changes);
+        const activeIds = this.store.listIds();
+        await this.tree.replaceSnapshot(changes.tree ?? before.tree, activeIds);
+        await this.view.replaceActiveIds(activeIds);
         this.current = { ...this.current!, instanceId: response.instanceId, revision: response.revision };
       }
       await complete?.(response);

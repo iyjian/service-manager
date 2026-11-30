@@ -14,7 +14,7 @@ import {
   type NotesSnapshot,
   type NoteTombstone,
 } from './notesStore';
-import { NotesTreeStore, type NotesTreeSnapshot } from './notesTreeStore';
+import { NotesTreeStore, type NotesTreeChanges, type NotesTreeSnapshot } from './notesTreeStore';
 
 const DATABASE_VERSION = 1;
 const APPLICATION_ID = 0x534d4e31;
@@ -31,6 +31,12 @@ interface DatabaseState {
   notes: NotesSnapshot;
   tombstones: NoteTombstone[];
   tree: NotesTreeSnapshot;
+}
+
+export interface NoteStoreChanges {
+  upsertedNotes: Note[];
+  deletedIds: string[];
+  tombstones: NoteTombstone[];
 }
 
 function record(value: unknown): value is Record<string, unknown> {
@@ -77,6 +83,47 @@ function replacement(value: unknown, tombstoneValue?: unknown): Pick<DatabaseSta
     } catch { throw new Error('Synced Note tombstones are invalid.'); }
   }).sort(compareIds);
   return { notes: { schemaVersion: NOTES_SCHEMA_VERSION, notes }, tombstones };
+}
+
+function incrementalChanges(value: unknown): NoteStoreChanges {
+  if (!record(value)
+    || !Array.isArray(value.upsertedNotes) || value.upsertedNotes.length > NOTE_LIMITS.notes
+    || !Array.isArray(value.deletedIds) || value.deletedIds.length > NOTE_LIMITS.notes
+    || !Array.isArray(value.tombstones) || value.tombstones.length > NOTE_LIMITS.tombstones) {
+    throw new Error('Synced Note changes are invalid.');
+  }
+
+  const noteIds = new Set<string>();
+  const upsertedNotes = value.upsertedNotes.map((candidate) => {
+    let note: Note;
+    try { note = normalizeNoteSnapshot(candidate); } catch { throw new Error('Synced Notes data is invalid.'); }
+    if (noteIds.has(note.id) || Buffer.byteLength(JSON.stringify(note)) > MAX_NOTE_ROW_BYTES) {
+      throw new Error('Synced Note changes are invalid.');
+    }
+    noteIds.add(note.id);
+    return note;
+  });
+
+  const deleted = new Set<string>();
+  const deletedIds = value.deletedIds.map((candidate) => {
+    const id = noteId(candidate);
+    if (deleted.has(id) || noteIds.has(id)) throw new Error('Synced Note changes are invalid.');
+    deleted.add(id);
+    return id;
+  });
+
+  const tombstoneIds = new Set<string>();
+  const tombstones = value.tombstones.map((candidate): NoteTombstone => {
+    try {
+      if (!record(candidate) || typeof candidate.deletedAt !== 'string') throw new Error();
+      const id = noteId(candidate.id);
+      if (noteIds.has(id) || tombstoneIds.has(id)) throw new Error();
+      const deletedAt = new Date(candidate.deletedAt).toISOString();
+      tombstoneIds.add(id);
+      return { id, deletedAt };
+    } catch { throw new Error('Synced Note changes are invalid.'); }
+  });
+  return { upsertedNotes, deletedIds, tombstones };
 }
 
 async function privateDirectory(directory: string): Promise<void> {
@@ -180,6 +227,16 @@ function writeTree(db: Database.Database, tree: NotesTreeSnapshot): void {
   db.prepare('DELETE FROM tree').run();
   const insert = db.prepare('INSERT INTO tree (note_id, parent_id, sort_order, position) VALUES (?, ?, ?, ?)');
   tree.nodes.forEach((node, index) => insert.run(node.noteId, node.parentId, node.order, index));
+}
+
+function writeTreeChanges(db: Database.Database, changes: NotesTreeChanges): void {
+  const remove = db.prepare('DELETE FROM tree WHERE note_id = ?');
+  for (const id of changes.removedNoteIds) remove.run(id);
+  const upsert = db.prepare(`INSERT INTO tree (note_id, parent_id, sort_order, position) VALUES (?, ?, ?, ?)
+    ON CONFLICT(note_id) DO UPDATE SET parent_id = excluded.parent_id, sort_order = excluded.sort_order, position = excluded.position`);
+  for (const node of changes.upsertedNodes) {
+    upsert.run(node.noteId, node.parentId, node.order, node.position);
+  }
 }
 
 function writeReplacement(db: Database.Database, state: Pick<DatabaseState, 'notes' | 'tombstones'>): void {
@@ -379,12 +436,53 @@ export class SqliteNotesStore {
     });
   }
 
+  async applyChanges(value: unknown): Promise<void> {
+    const changes = incrementalChanges(value);
+    return this.serialize(() => {
+      const db = this.connection();
+      db.transaction(() => {
+        const noteRow = db.prepare('SELECT 1 FROM notes WHERE id = ?');
+        const tombstoneRow = db.prepare('SELECT 1 FROM tombstones WHERE id = ?');
+        for (const note of changes.upsertedNotes) {
+          if (tombstoneRow.get(note.id)) throw new Error('Synced Note changes conflict with existing tombstones.');
+        }
+        const deleted = new Set(changes.deletedIds);
+        for (const item of changes.tombstones) {
+          if (tombstoneRow.get(item.id) || (noteRow.get(item.id) && !deleted.has(item.id))) {
+            throw new Error('Synced Note changes conflict with the existing workspace.');
+          }
+        }
+
+        const upsert = db.prepare('INSERT INTO notes (id, data) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data WHERE notes.data != excluded.data');
+        const remove = db.prepare('DELETE FROM notes WHERE id = ?');
+        const addTombstone = db.prepare('INSERT INTO tombstones (id, deleted_at) VALUES (?, ?)');
+        for (const note of changes.upsertedNotes) upsert.run(note.id, JSON.stringify(note));
+        for (const id of changes.deletedIds) remove.run(id);
+        for (const item of changes.tombstones) addTombstone.run(item.id, item.deletedAt);
+
+        const noteCount = db.prepare('SELECT count(*) AS count FROM notes').get() as { count: number };
+        if (noteCount.count > NOTE_LIMITS.notes) {
+          throw new Error(`No more than ${NOTE_LIMITS.notes} notes can be stored.`);
+        }
+        const tombstoneCount = db.prepare('SELECT count(*) AS count FROM tombstones').get() as { count: number };
+        if (tombstoneCount.count > NOTE_LIMITS.tombstones) {
+          throw new Error(`No more than ${NOTE_LIMITS.tombstones} deleted Note records can be stored.`);
+        }
+      }).immediate();
+      this.listCache = undefined;
+    });
+  }
+
   createTreeStore(): NotesTreeStore {
     this.treeStore ??= new NotesTreeStore({
       read: () => this.serialize(() => readTree(this.connection())),
       write: (snapshot) => this.serialize(() => {
         const db = this.connection();
         db.transaction(() => writeTree(db, snapshot)).immediate();
+      }),
+      writeChanges: (changes) => this.serialize(() => {
+        const db = this.connection();
+        db.transaction(() => writeTreeChanges(db, changes)).immediate();
       }),
     });
     return this.treeStore;

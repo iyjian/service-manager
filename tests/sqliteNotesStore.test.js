@@ -110,6 +110,95 @@ test('CRUD preserves defaults, normalization, isolated return values and durable
   assert.equal(store.exportTombstones().length, 2);
 });
 
+test('applyChanges updates only targeted rows, appends tombstones, and skips unchanged writes', async (t) => {
+  const { store } = await workspace(t);
+  const initial = [note('a'), note('b'), note('c')];
+  const retired = { id: 'retired', deletedAt: timestamp };
+  await store.replaceSnapshot(snapshot(initial), [retired]);
+  assert.deepEqual(store.search('body'), ['a', 'b', 'c']);
+
+  const updated = note('a', { content: 'incremental needle', updatedAt: '2026-09-13T00:00:00.000Z' });
+  const created = note('d', { content: 'created incrementally' });
+  const untouchedBefore = store.database.prepare('SELECT data FROM notes WHERE id = ?').get('c');
+  const retiredBefore = store.database.prepare('SELECT deleted_at FROM tombstones WHERE id = ?').get('retired');
+  const changesBefore = store.database.prepare('SELECT total_changes() AS count').get().count;
+  await store.applyChanges({
+    upsertedNotes: [updated, created],
+    deletedIds: ['b'],
+    tombstones: [{ id: 'b', deletedAt: timestamp }],
+  });
+
+  assert.equal(store.database.prepare('SELECT total_changes() AS count').get().count - changesBefore, 4);
+  assert.deepEqual(store.list(), [updated, note('c'), created]);
+  assert.deepEqual(store.exportTombstones(), [{ id: 'b', deletedAt: timestamp }, retired]);
+  assert.deepEqual(store.database.prepare('SELECT data FROM notes WHERE id = ?').get('c'), untouchedBefore);
+  assert.deepEqual(store.database.prepare('SELECT deleted_at FROM tombstones WHERE id = ?').get('retired'), retiredBefore);
+  assert.deepEqual(store.search('incremental needle'), ['a']);
+
+  const noOpBefore = store.database.prepare('SELECT total_changes() AS count').get().count;
+  await store.applyChanges({ upsertedNotes: [store.get('a')], deletedIds: ['absent'], tombstones: [] });
+  assert.equal(store.database.prepare('SELECT total_changes() AS count').get().count, noOpBefore);
+  await store.close();
+  await store.load();
+  assert.deepEqual(store.get('a'), updated);
+  assert.deepEqual(store.get('d'), created);
+  assert.equal(store.get('b'), undefined);
+});
+
+test('applyChanges rejects duplicate and conflicting IDs without partial mutation', async (t) => {
+  const { store } = await workspace(t);
+  const initial = snapshot([note('a'), note('b')]);
+  const initialTombstones = [{ id: 'retired', deletedAt: timestamp }];
+  await store.replaceSnapshot(initial, initialTombstones);
+  const cases = [
+    { upsertedNotes: [note('a'), note(' a ')], deletedIds: [], tombstones: [] },
+    { upsertedNotes: [], deletedIds: ['a', ' a '], tombstones: [] },
+    { upsertedNotes: [note('a')], deletedIds: ['a'], tombstones: [] },
+    { upsertedNotes: [note('a')], deletedIds: [], tombstones: [{ id: 'a', deletedAt: timestamp }] },
+    { upsertedNotes: [], deletedIds: [], tombstones: [{ id: 'x', deletedAt: timestamp }, { id: ' x ', deletedAt: timestamp }] },
+    { upsertedNotes: [], deletedIds: [], tombstones: [{ id: 'a', deletedAt: timestamp }] },
+    { upsertedNotes: [note('retired')], deletedIds: [], tombstones: [] },
+    { upsertedNotes: [], deletedIds: [], tombstones: [{ id: 'retired', deletedAt: timestamp }] },
+    { upsertedNotes: [], deletedIds: ['a'], tombstones: [{ id: 'a', deletedAt: 'invalid' }] },
+    { upsertedNotes: [note('a', { updatedAt: 'invalid' })], deletedIds: [], tombstones: [] },
+  ];
+  for (const changes of cases) {
+    await assert.rejects(store.applyChanges(changes), /invalid|conflict/i);
+    assert.deepEqual(store.exportSnapshot(), initial);
+    assert.deepEqual(store.exportTombstones(), initialTombstones);
+  }
+});
+
+test('applyChanges rolls back failed row writes and leaves the queue usable', async (t) => {
+  const { store } = await workspace(t);
+  const initial = snapshot([note('a'), note('b'), note('c')]);
+  await store.replaceSnapshot(initial);
+  const prepare = store.database.prepare.bind(store.database);
+  let inserts = 0;
+  store.database.prepare = (sql) => {
+    const statement = prepare(sql);
+    if (sql.startsWith('INSERT INTO tombstones')) {
+      const run = statement.run.bind(statement);
+      statement.run = (...args) => {
+        if (++inserts === 2) throw new Error('simulated incremental disk failure');
+        return run(...args);
+      };
+    }
+    return statement;
+  };
+  try {
+    await assert.rejects(store.applyChanges({
+      upsertedNotes: [note('c', { content: 'must roll back' }), note('d')],
+      deletedIds: ['a', 'b'],
+      tombstones: [{ id: 'a', deletedAt: timestamp }, { id: 'b', deletedAt: timestamp }],
+    }), /simulated incremental disk failure/);
+  } finally { store.database.prepare = prepare; }
+  assert.deepEqual(store.exportSnapshot(), initial);
+  assert.deepEqual(store.exportTombstones(), []);
+  await store.applyChanges({ upsertedNotes: [note('c', { content: 'queue recovered' })], deletedIds: [], tombstones: [] });
+  assert.equal(store.get('c').content, 'queue recovered');
+});
+
 test('compareAndUpdate rejects stale and deleted bases, including an already matching draft', async (t) => {
   const { store } = await workspace(t);
   const base = await store.create();
@@ -208,6 +297,46 @@ test('SQLite tree backend keeps validation and persists queued tree changes acro
   await store.load();
   await tree.load(['a', 'b']);
   assert.equal(tree.get('b').parentId, null);
+});
+
+test('SQLite tree deltas update shifted positions in place and roll back failed writes', async (t) => {
+  const { store } = await workspace(t);
+  await store.replaceSnapshot(snapshot([note('a'), note('b'), note('c')]));
+  const tree = store.createTreeStore();
+  await tree.load(['a', 'b', 'c']);
+  const rows = () => store.database.prepare('SELECT note_id, parent_id, sort_order, position FROM tree ORDER BY position').all();
+
+  const changesBefore = store.database.prepare('SELECT total_changes() AS count').get().count;
+  const moved = await tree.move('c', null, 'a');
+  assert.equal(store.database.prepare('SELECT total_changes() AS count').get().count - changesBefore, 3);
+  assert.deepEqual(rows().map(row => [row.note_id, row.position]), moved.nodes.map((node, position) => [node.noteId, position]));
+
+  const noOpBefore = store.database.prepare('SELECT total_changes() AS count').get().count;
+  await tree.replaceSnapshot(tree.snapshot(), ['a', 'b', 'c']);
+  assert.equal(store.database.prepare('SELECT total_changes() AS count').get().count, noOpBefore);
+
+  const durableBeforeFailure = rows();
+  const memoryBeforeFailure = tree.snapshot();
+  const prepare = store.database.prepare.bind(store.database);
+  let upserts = 0;
+  store.database.prepare = (sql) => {
+    const statement = prepare(sql);
+    if (sql.startsWith('INSERT INTO tree')) {
+      const run = statement.run.bind(statement);
+      statement.run = (...args) => {
+        if (++upserts === 2) throw new Error('simulated tree disk failure');
+        return run(...args);
+      };
+    }
+    return statement;
+  };
+  try { await assert.rejects(tree.move('b', null, 'a'), /simulated tree disk failure/); }
+  finally { store.database.prepare = prepare; }
+  assert.deepEqual(rows(), durableBeforeFailure);
+  assert.deepEqual(tree.snapshot(), memoryBeforeFailure);
+  await tree.move('b', null, 'a');
+  assert.equal(tree.get('b').parentId, null);
+  assert.deepEqual(rows().map(row => [row.note_id, row.position]), tree.snapshot().nodes.map((node, position) => [node.noteId, position]));
 });
 
 test('concurrent updates serialize and compareAndUpdate checks the base inside its transaction', async (t) => {
