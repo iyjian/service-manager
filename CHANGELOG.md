@@ -2,6 +2,11 @@
 
 All notable changes to Service Manager are documented in this file. The newest releases are listed first.
 
+## [0.3.103] - 2026-11-30
+
+### Fixed
+- Fixed Note creation incorrectly reporting failure after the server had committed the Note when result metadata was missing; the committed Note change now confirms its identity.
+
 ## [0.3.102] - 2026-11-28
 
 ### Changed

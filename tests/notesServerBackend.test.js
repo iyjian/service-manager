@@ -168,6 +168,41 @@ test('semantic create, update, move and delete commit remotely and update the lo
  assert.ok(f.writes().every(call => typeof call.body.requestId === 'string' && call.body.requestId.length > 0));
 });
 
+test('create accepts a committed Note change when result metadata is missing', async t => {
+ const f = await fixture(t); await f.backend.run(async () => undefined);
+ const api = f.deployment.api;
+ f.deployment.api = async (route, body) => {
+  const response = await api(route, body);
+  if (route === '/v1/notes/create' && !response.replayed) {
+   const { result: _result, ...withoutResult } = response;
+   return withoutResult;
+  }
+  return response;
+ };
+ const created = await f.backend.create({ parentId: 'one' });
+ assert.equal(typeof created.id, 'string'); assert.equal(f.backend.tree.get(created.id).parentId, 'one');
+ assert.equal(f.state().notes.length, 2); assert.equal(f.state().revision, 2);
+ assert.equal(f.backend.store.get(created.id).content, EMPTY_RICH_TEXT_CONTENT);
+ assert.equal(f.backend.status().pendingRequests, 0);
+});
+
+test('create uniquely reconciles a committed Note when result and changes are both missing', async t => {
+ const f = await fixture(t); await f.backend.run(async () => undefined);
+ const api = f.deployment.api;
+ f.deployment.api = async (route, body) => {
+  const response = await api(route, body);
+  if (route === '/v1/notes/create' && !response.replayed) {
+   const { result: _result, changes: _changes, ...metadata } = response;
+   return metadata;
+  }
+  return response;
+ };
+ const created = await f.backend.create({ parentId: null });
+ assert.equal(f.state().notes.length, 2); assert.equal(f.state().revision, 2);
+ assert.equal(f.backend.store.get(created.id).content, EMPTY_RICH_TEXT_CONTENT);
+ assert.equal(f.backend.tree.get(created.id).parentId, null);
+});
+
 test('a semantic conflict restores the authoritative cache without losing the durable draft', async t => {
  const f = await fixture(t); await f.backend.run(async () => undefined);
  const edited = draft('edited'); f.setConflict(true);

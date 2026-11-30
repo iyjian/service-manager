@@ -470,8 +470,13 @@ export class RemoteNotesBackend {
   }
 
   async create(input: NotePlacementInput): Promise<Note> {
+    const previousIds = new Set(this.store.listIds());
     const response = await this.semantic<{ noteId: string }>('/v1/notes/create', input);
-    const id = response.result?.noteId;
+    const upserted = response.changes?.upsertedNotes;
+    const newIds = this.store.listIds().filter(id => !previousIds.has(id));
+    const id = response.result?.noteId
+      ?? (upserted?.length === 1 ? upserted[0].id : undefined)
+      ?? (newIds.length === 1 ? newIds[0] : undefined);
     if (typeof id !== 'string') {
       if (response.replayed) {
         throw new Error('The earlier create was committed before result recording was available. Review the refreshed workspace before creating another Note.');
