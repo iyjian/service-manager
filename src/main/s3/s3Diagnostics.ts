@@ -13,10 +13,7 @@ function identity(input: Parameters<typeof fetch>[0]): Record<string, string> {
     const segments = url.pathname.split('/').filter(Boolean);
     const object = segments.slice(1).join('/');
     const type = object === 'service-manager/v4/head.json' ? 'head'
-      : object.startsWith('service-manager/v4/manifests/') ? 'manifest'
-        : object.startsWith('service-manager/v4/notes-trees/') ? 'notes-tree'
-          : object.startsWith('service-manager/v4/notes/') ? 'note'
-            : object === 'service-manager-sync-v5/notes/database.sqlite3.enc' ? 'notes-database' : 'other';
+      : object.startsWith('service-manager/v4/manifests/') ? 'manifest' : 'other';
     const digest = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 24);
     return { objectType: type, targetId: digest(`${url.origin}/${segments[0] ?? ''}`), objectId: digest(object) };
   } catch { return { objectType: 'unknown' }; }

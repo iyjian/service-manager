@@ -90,7 +90,7 @@ export class NotesServerDeployment {
   async health(requiredVaultSchema = 0): Promise<ServerHealth> {
     let health = await this.api<ServerHealth>('/v1/health');
     if (health.protocol !== 1 || typeof health.instanceId !== 'string' || !Number.isSafeInteger(health.revision)) throw new Error('Unsupported Notes Server protocol.');
-    if (this.settings.enabled && this.settings.instanceId === health.instanceId
+    if (this.settings.setupComplete && this.settings.instanceId === health.instanceId
       && !this.upgradeAttempted && (olderVersion(health.version, this.version)
         || (health.version === this.version && (health.vaultSchema ?? 0) < requiredVaultSchema))) {
       this.upgradeAttempted = true;

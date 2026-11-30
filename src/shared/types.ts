@@ -770,11 +770,6 @@ export interface NotesTreeSnapshot {
   nodes: NotesTreeNode[];
 }
 
-export interface NotesSyncGuardState {
-  status: 'not-configured' | 'checking' | 'ready' | 'remote-updated' | 'offline' | 'diverged';
-  editable: boolean;
-}
-
 export interface NotesWorkspaceSnapshot {
   notes: NoteSummary[];
   tree: NotesTreeSnapshot;
@@ -1369,10 +1364,6 @@ export interface SettingsApi {
   saveNoteShareSettings: (draft: NoteShareSettingsDraft) => Promise<NoteShareSettingsView>;
   revealNoteShareShortenerCredentials: () => Promise<NoteShareShortenerCredentialValues>;
   getS3SyncSettings: () => Promise<S3SyncSettingsView>;
-  checkNotesSync: () => Promise<NotesSyncGuardState>;
-  uploadNotesOnLeave: () => Promise<void>;
-  allowOfflineNotesEditing: () => Promise<NotesSyncGuardState>;
-  onNotesSyncGuardChanged: (listener: (state: NotesSyncGuardState) => void) => () => void;
   saveS3SyncSettings: (draft: S3SyncSettingsDraft) => Promise<S3SyncSettingsView>;
   testS3Connection: (draft: S3ConnectionTestDraft) => Promise<void>;
   revealS3SyncCredentials: () => Promise<S3CredentialValues>;
@@ -1489,10 +1480,10 @@ export interface NotesServerSettingsDraft {
   privateKeyId?: string; password?: string; privateKey?: string; passphrase?: string;
 }
 export interface NotesServerSettingsView extends Omit<NotesServerSettingsDraft, 'password' | 'privateKey' | 'passphrase'> {
-  setupComplete: boolean; configured: boolean; enabled: boolean; hasPassword: boolean; hasPrivateKey: boolean; hasPassphrase: boolean; instanceId?: string;
+  setupComplete: boolean; configured: boolean; hasPassword: boolean; hasPrivateKey: boolean; hasPassphrase: boolean; instanceId?: string;
 }
 export interface NotesServerStatus {
-  enabled: boolean; connected: boolean; version?: string; instanceId?: string; revision?: number; pendingDrafts: number; message: string;
+  connected: boolean; version?: string; instanceId?: string; revision?: number; pendingDrafts: number; pendingRequests: number; message: string;
 }
 export interface NotesServerApi {
   listHosts(): Promise<NotesServerHostOption[]>;
@@ -1501,7 +1492,7 @@ export interface NotesServerApi {
   importPrivateKey(): Promise<boolean>;
   getSettings(): Promise<NotesServerSettingsView>;
   saveSettings(input: NotesServerSettingsDraft): Promise<NotesServerSettingsView>;
-  action(action: 'test' | 'deploy' | 'start' | 'stop' | 'restart' | 'logs' | 'migrate' | 'use-server' | 'backup' | 'recover-drafts'): Promise<string>;
+  action(action: 'test' | 'deploy' | 'start' | 'stop' | 'restart' | 'logs' | 'connect' | 'backup' | 'recover-drafts'): Promise<string>;
   cancel(): Promise<void>;
   status(): Promise<NotesServerStatus>;
   preserveDraft(id: string, expectedNote: Note, draft: NoteDraft): Promise<boolean>;

@@ -5,7 +5,7 @@ import type { VaultRecord } from './entries';
 export function remoteVault(deployment: NotesServerDeployment): VaultRemote {
   let checked = false;
   return {
-    enabled: () => deployment.settings.enabled && Boolean(deployment.settings.instanceId),
+    enabled: () => deployment.settings.setupComplete && Boolean(deployment.settings.instanceId),
     async read() {
       if (!checked) {
         const health = await deployment.health(3);

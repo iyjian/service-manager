@@ -19,7 +19,7 @@ test('Notes connection and sync messages share a reserved bottom status bar', as
   assert.equal((html.match(/id="notes-cloud-status"/g) ?? []).length, 1);
   assert.match(styles, /\.notes-page\{[^}]*grid-template-rows:minmax\(0,1fr\) 22px/);
   assert.match(styles, /\.notes-cloud-status\{[^}]*overflow:hidden[^}]*text-overflow:ellipsis[^}]*white-space:nowrap/);
-  assert.match(notesPage, /this\.cloudStatus\.title = this\.cloudStatus\.textContent/);
+  assert.match(notesPage, /this\.cloudStatus\.title = state\?\.message \?\? 'Connecting to Notes Server…'/);
 });
 
 function normalizeCompiledMain(source) {
@@ -39,11 +39,11 @@ async function readIntegrationFiles() {
     notesPage,
     codeMirrorVendor,
     settingsDialog,
+    notesServerSettings,
     preload,
     mainEntry,
     appWindow,
     ipcChannels,
-    notesStore,
   ] = await Promise.all([
     readFile(path.join(rendererRoot, 'index.html'), 'utf8'),
     readFile(path.join(rendererRoot, 'tailwind.css'), 'utf8'),
@@ -52,18 +52,18 @@ async function readIntegrationFiles() {
     readFile(path.join(rendererRoot, 'pages', 'notesPage.js'), 'utf8'),
     readFile(path.join(rendererRoot, 'vendor', 'codemirror.js'), 'utf8'),
     readFile(path.join(rendererRoot, 'pages', 'settingsDialog.js'), 'utf8'),
+    readFile(path.join(rendererRoot, 'pages', 'notesServerSettings.js'), 'utf8'),
     readFile(path.join(mainRoot, 'core', 'preload.js'), 'utf8'),
     readFile(path.join(mainRoot, 'core', 'main.js'), 'utf8'),
     readFile(path.join(mainRoot, 'core', 'appWindow.js'), 'utf8'),
     readFile(path.join(mainRoot, 'core', 'ipcChannels.js'), 'utf8'),
-    readFile(path.join(mainRoot, 'notes', 'notesStore.js'), 'utf8'),
   ]);
   const main = normalizeCompiledMain([mainEntry, appWindow, ipcChannels].join('\n'));
-  return { html, styles, baseStyles, renderer, notesPage, codeMirrorVendor, settingsDialog, preload, main, notesStore };
+  return { html, styles, baseStyles, renderer, notesPage, codeMirrorVendor, settingsDialog, notesServerSettings, preload, main };
 }
 
-test('compiled Notes page and bridge expose the hierarchical local workspace flow', async () => {
-  const { html, styles, renderer, notesPage, codeMirrorVendor, preload, main, notesStore } = await readIntegrationFiles();
+test('compiled Notes page and bridge expose the hierarchical Notes Server workspace flow', async () => {
+  const { html, styles, renderer, notesPage, codeMirrorVendor, preload, main } = await readIntegrationFiles();
 
   assert.match(html, /<main class="app-shell hidden" data-page="notes">/);
   assert.match(html, /id="notes-search"[^>]*type="search"/);
@@ -158,23 +158,22 @@ test('compiled Notes page and bridge expose the hierarchical local workspace flo
   const instanceLockProbe = main.indexOf('assertUserDataInstanceLockAvailable');
   const singleInstanceLock = main.indexOf('requestSingleInstanceLock()');
   const durableInstanceLock = main.indexOf('acquireUserDataInstanceLock');
-  const notesStoreInitialization = main.indexOf('new sqliteNotesStore_1.SqliteNotesStore');
+  const remoteNotesInitialization = main.indexOf('remoteNotes = new backend_1.RemoteNotesBackend');
+  const remoteNotesReady = main.indexOf('await remoteNotes.initialize()');
+  const windowCreation = main.indexOf('    createWindow();', remoteNotesReady);
   assert.ok(
     instanceLockProbe >= 0
       && singleInstanceLock > instanceLockProbe
       && durableInstanceLock > singleInstanceLock
-      && notesStoreInitialization > durableInstanceLock,
+      && remoteNotesInitialization > durableInstanceLock
+      && remoteNotesReady > remoteNotesInitialization
+      && windowCreation > remoteNotesReady,
   );
   assert.match(main, /process\.once\('exit',[\s\S]*releaseUserDataInstanceLock\(\)/);
   assert.match(main, /app\.on\('second-instance'/);
-  assert.match(main, /new sqliteNotesStore_1\.SqliteNotesStore\(app\.getPath\('userData'\)\)/);
-  assert.match(main, /notesTreeStore = notesStore\.createTreeStore\(\)/);
-  assert.match(main, /new notesTreeViewStore_1\.NotesTreeViewStore\([^\n]*join\([^\n]*getPath\('userData'\), 'notes-tree-view\.json'\)\)/);
-  assert.match(main, /noteTombstones: includeNotes \? activeNotesStore\.exportTombstones\(\) : \[\]/);
-  assert.match(main, /notesTree: includeNotes \? getNotesTreeStore\(\)\.snapshot\(\)/);
-  assert.match(main, /getNotesWorkspaceApplyCoordinator\(\)\.replace\(\{\s*notes: staged\.notes,\s*tombstones: staged\.noteTombstones,\s*tree: staged\.notesTree/);
-  assert.match(main, /notesWorkspaceApplyCoordinator = new notesWorkspaceApply_1\.NotesWorkspaceApplyCoordinator/);
-  assert.match(main, /await notesWorkspaceApplyCoordinator\.recover\(\)/);
+  assert.match(main, /canOpenPanels: \(\) => notesServerSettings\?\.setupComplete === true/);
+  assert.doesNotMatch(main, /new sqliteNotesStore_1\.SqliteNotesStore|notesTreeStore = notesStore\.createTreeStore|new notesTreeViewStore_1\.NotesTreeViewStore/);
+  assert.doesNotMatch(main, /notesWorkspaceApplyCoordinator = new notesWorkspaceApply_1\.NotesWorkspaceApplyCoordinator|await notesWorkspaceApplyCoordinator\.recover\(\)/);
   assert.match(renderer, /registerNotesPage\(\)/);
   assert.match(notesPage, /id:\s*'notes'/);
   assert.match(notesPage, /import \{ basicSetup, EditorView \} from 'codemirror'/);
@@ -205,24 +204,16 @@ test('compiled Notes page and bridge expose the hierarchical local workspace flo
   assert.match(notesPage, /await this\.flushAllPendingSaves\(\);[\s\S]*?const editVersionBaseline = new Map\(this\.editVersions\)[\s\S]*?this\.applyWorkspace\(workspace, editVersionBaseline\)/);
   assert.match(notesPage, /This will permanently delete \$\{preview\.expectedIds\.length\} Notes in this subtree\./);
   assert.match(main, /const rendererApply = await prepareRendererNotesPersistentApply\(\)/);
-  assert.match(main, /publishPersistentDataReload\('s3', rendererApply, \{/);
+  assert.match(main, /publishPersistentDataReload\('trilium', rendererApply, \{/);
   assert.match(main, /if \(!reloadOwnsRelease\)\s+releaseRendererNotesPersistentApply\(rendererApply\)/);
-  assert.match(main, /sameNoteIds\(deletedIds, input\.expectedIds\)/);
-  assert.match(main, /status: 'changed'[\s\S]*?preview: noteDeletePreview\(input\.id\)/);
-  assert.match(main, /getNotesStore\(\)\.deleteMany\(deletedIds\)/);
-  assert.match(main, /const requestedIds = 'noteIds' in input \? input\.noteIds : \[input\.noteId\];[\s\S]*?const expandableIds = requestedIds\.filter\(\(noteId\) => activeIdSet\.has\(noteId\)\);[\s\S]*?getNotesTreeViewStore\(\)\.setMany\(/);
-  const deleteHandlerStart = main.indexOf('handleNotes(IPC_CHANNELS.notesDelete,');
-  const deleteHandlerEnd = main.indexOf('handleNotes(IPC_CHANNELS.notesRecoverDrafts,', deleteHandlerStart);
-  assert.ok(deleteHandlerStart >= 0 && deleteHandlerEnd > deleteHandlerStart);
-  const deleteHandler = main.slice(deleteHandlerStart, deleteHandlerEnd);
-  assert.doesNotMatch(deleteHandler, /getNotesStore\(\)\.replaceSnapshot\(/);
-  assert.doesNotMatch(main, /The Notes tree changed after confirmation/);
-  assert.match(main, /getNotesStore\(\)\.compareAndUpdate\(id, expectedNote, draft\)/);
-  assert.match(notesStore, /This Note changed after the editor loaded it/);
-  assert.match(main, /classifyNoteDraftRecovery\)\(current, recovery\.expectedNote, recovery\.draft\)/);
-  assert.match(main, /decision === 'already-saved'/);
-  assert.match(main, /decision === 'update'/);
-  assert.match(main, /runS3SharedDataMutation\(async \(\) => notesWorkspaceSnapshot\(\)\)/);
+  assert.match(main, /const requestedIds = 'noteIds' in input \? input\.noteIds : \[input\.noteId\];/);
+  assert.match(main, /const expandableIds = requestedIds\.filter\(noteId => activeIdSet\.has\(noteId\)\);/);
+  assert.match(main, /getNotesTreeViewStore\(\)\.setMany\(expandableIds, input\.expanded, activeIds\)/);
+  assert.match(main, /await getRemoteNotes\(\)\.create\(placement\)/);
+  assert.match(main, /return getRemoteNotes\(\)\.update\(id, expectedNote, draft\)/);
+  assert.match(main, /await getRemoteNotes\(\)\.move\(input\)/);
+  assert.match(main, /return getRemoteNotes\(\)\.delete\(input\)/);
+  assert.match(main, /return getRemoteNotes\(\)\.recover\(validateNoteDraftRecoveries\(inputValue\)\)/);
   assert.match(notesPage, /className = 'notes-list-remove'/);
   assert.match(notesPage, /className = 'notes-tree-add'/);
   assert.match(notesPage, /row\.draggable = true/);
@@ -230,19 +221,31 @@ test('compiled Notes page and bridge expose the hierarchical local workspace flo
   assert.match(codeMirrorVendor, /const basicSetup/);
 });
 
-test('Notes mutations trigger database sync while settings snapshots exclude Notes', async () => {
+test('S3 snapshots collect only Hosts and Proxy without Notes database sync guards', async () => {
   const main = await readFile(path.join(projectRoot, 'src', 'main', 'core', 'main.ts'), 'utf8');
-  assert.match(main, /snapshotProvider: \(\) => runS3SharedDataMutation\(\(\) => collectS3SharedAppDataUnlocked\(false\)\)/);
-  assert.match(main, /notesDatabase,[\s\S]*?onStateChanged/);
-  assert.match(main, /onNotesSyncGuardChanged:.*notesSyncGuardState/);
-  assert.match(main, /freezeNotesForGuard: async/);
-  assert.match(main, /s3SyncRuntime\?\.assertNotesEditable\(\)/);
-  assert.match(main, /capture: captureNotesDatabase/);
-  assert.doesNotMatch(main, /notesIncrementalProvider:/);
-  assert.match(main, /IPC_CHANNELS\.notesUpdate[\s\S]*?\{ kind: 'notes', upsertIds: \[id\] \}/);
-  assert.match(main, /IPC_CHANNELS\.notesMove[\s\S]*?\{ kind: 'notes', treeChanged: true \}/);
-  assert.match(main, /IPC_CHANNELS\.notesDelete[\s\S]*?deleteIds: deletedIds,[\s\S]*?treeChanged: true/);
+  const sharedSnapshotStart = main.indexOf('async function collectS3SharedAppDataUnlocked(');
+  const sharedSnapshotEnd = main.indexOf('function validateS3AppliedHosts(', sharedSnapshotStart);
+  assert.ok(sharedSnapshotStart >= 0 && sharedSnapshotEnd > sharedSnapshotStart);
+  const sharedSnapshot = main.slice(sharedSnapshotStart, sharedSnapshotEnd);
+
+  assert.match(sharedSnapshot, /getProxyRuntime\(\)\.exportPersistentSnapshot\(\)/);
+  assert.match(sharedSnapshot, /hostsForS3Snapshot\(getStore\(\)\.listHosts\(\)\)/);
+  assert.match(sharedSnapshot, /createS3SharedAppData\(\{ hosts: snapshotHosts, proxy \}\)/);
+  assert.doesNotMatch(sharedSnapshot, /\bnotes?\b|noteTombstones|notesTree/i);
+  assert.match(main, /snapshotProvider: \(\) => runS3SharedDataMutation\(collectS3SharedAppDataUnlocked\)/);
+  assert.doesNotMatch(main, /notesDatabase|onNotesSyncGuardChanged|freezeNotesForGuard|assertNotesEditable|captureNotesDatabase|notesIncrementalProvider/);
+  assert.doesNotMatch(main, /\{ kind: 'notes', upsertIds|deleteIds: deletedIds/);
   assert.doesNotMatch(main, /powerMonitor|s3SyncRuntime\?\.checkForRemoteChanges/);
+});
+
+test('Notes Server setup completion gates panels and locks the active connection', async () => {
+  const { main, notesServerSettings } = await readIntegrationFiles();
+
+  assert.match(main, /canOpenPanels: \(\) => notesServerSettings\?\.setupComplete === true/);
+  assert.match(notesServerSettings, /hostOptions = hosts;\s*serverConnectionLocked = state\.setupComplete/);
+  assert.match(notesServerSettings, /querySelector\('\[data-notes-host\]'\)\.disabled = working \|\| serverConnectionLocked/);
+  assert.match(notesServerSettings, /if \(!\(action === 'setup' && \(await window\.notesServerApi\.getSettings\(\)\)\.setupComplete\)\)/);
+  assert.match(notesServerSettings, /await window\.notesServerApi\.action\('deploy'\);[\s\S]*?await window\.notesServerApi\.action\('connect'\);[\s\S]*?window\.location\.reload\(\)/);
 });
 
 test('compiled Notes exposes file cards, the six-dot command handle, and PDF or Markdown downloads', async () => {
@@ -717,17 +720,18 @@ test('Settings is fixed-height and shares Save across S3, Notes, LLM and Shortcu
   assert.match(settingsDialog, /id="llm-token-remove"|llmTokenRemoveButton/);
   assert.ok(settingsDialog.includes("!hasToken || !/^http:\\/\\//i.test(llmEndpointInput.value.trim())"));
   assert.match(settingsDialog, /Promise\.allSettled\(\[[\s\S]*?getS3SyncSettings\(\)[\s\S]*?getUiPreferences\(\)[\s\S]*?getNoteShareSettings\(\)[\s\S]*?getLlmSettings\(\)/);
-  assert.match(notesPage, /await Promise\.all\([\s\S]*?if \(this\.notes\.some\([\s\S]*?throw new Error\('Some notes could not be saved\./);
+  assert.match(notesPage, /async flushAllPendingSaves\(\)[\s\S]*?await Promise\.all\([\s\S]*?window\.notesServerApi\.preserveDraft\(note\.id, cloneNote\(expected\)/);
+  assert.match(notesPage, /throw new Error\('The local draft could not be saved\.'\)/);
   assert.match(settingsDialog, /for \(const input of s3Inputs\)\s*input\.disabled = locked \|\| !s3SettingsLoaded/);
   assert.match(settingsDialog, /\.\.\.\(accessKeyId \? \{ accessKeyId \} : \{\}\)/);
   assert.match(settingsDialog, /\.\.\.\(secretAccessKey \? \{ secretAccessKey \} : \{\}\)/);
 
   assert.match(main, /new llmSettingsStore_1\.LlmSettingsStore\(\{[\s\S]*?join\([^\n]*getPath\('userData'\), 'llm-settings\.json'\)/);
   const sharedSnapshotStart = main.indexOf('async function collectS3SharedAppDataUnlocked(');
-  const sharedSnapshotEnd = main.indexOf('function localSharedNotes()', sharedSnapshotStart);
+  const sharedSnapshotEnd = main.indexOf('function validateS3AppliedHosts(', sharedSnapshotStart);
   assert.ok(sharedSnapshotStart >= 0 && sharedSnapshotEnd > sharedSnapshotStart);
   const sharedSnapshot = main.slice(sharedSnapshotStart, sharedSnapshotEnd);
-  assert.doesNotMatch(sharedSnapshot, /llm|model|token/i);
+  assert.doesNotMatch(sharedSnapshot, /llm|model|token|\bnotes?\b|noteTombstones|notesTree/i);
 });
 
 test('Settings hydrates saved S3 and LLM credentials masked and reveals only one selected field', async () => {
@@ -787,22 +791,33 @@ test('Settings hydrates saved S3 and LLM credentials masked and reveals only one
   assert.doesNotMatch(settingsDialog, /clearCredentials|Clear Credentials/);
 });
 
-test('normal and signal shutdown flush the complete Notes/Settings state and stop active work', async () => {
+test('normal and signal shutdown preserve Notes drafts and unconfirmed writes, close Notes Server, and stop active work', async () => {
   const { main } = await readIntegrationFiles();
+  const prepareQuitStart = main.indexOf('async function prepareNotesForQuit()');
+  const prepareQuitEnd = main.indexOf('function runFinalExitAction', prepareQuitStart);
   const shutdownStart = main.indexOf('async function shutdownRuntimesForQuit()');
   const shutdownEnd = main.indexOf('function requestQuitAfterRuntimeShutdown', shutdownStart);
+  assert.ok(prepareQuitStart >= 0 && prepareQuitEnd > prepareQuitStart);
   assert.ok(shutdownStart >= 0 && shutdownEnd > shutdownStart);
+  const prepareQuit = main.slice(prepareQuitStart, prepareQuitEnd);
   const shutdown = main.slice(shutdownStart, shutdownEnd);
 
-  assert.match(shutdown, /Promise\.resolve\(\)\.then\(\(\) => notesStore\?\.flush\(\)\)/);
-  assert.match(shutdown, /Promise\.resolve\(\)\.then\(\(\) => notesTreeStore\?\.flush\(\)\)/);
-  assert.match(shutdown, /Promise\.resolve\(\)\.then\(\(\) => notesTreeViewStore\?\.flush\(\)\)/);
+  assert.match(prepareQuit, /const apply = await prepareRendererNotesPersistentApply\(\)/);
+  assert.match(prepareQuit, /const state = getRemoteNotes\(\)\.status\(\)/);
+  assert.match(prepareQuit, /state\.pendingDrafts > 0 \|\| state\.pendingRequests > 0/);
+  assert.match(prepareQuit, /state\.pendingDrafts[\s\S]*?saved locally[\s\S]*?available when you reopen the app/);
+  assert.match(prepareQuit, /state\.pendingRequests > 0[\s\S]*?saved locally and will be replayed/);
+  assert.match(prepareQuit, /hasPendingWork \? 'Quit with local changes' : 'Quit'/);
+  assert.match(prepareQuit, /if \(!quitting\)\s*releaseRendererNotesPersistentApply\(apply\)/);
+  assert.match(shutdown, /await flushRendererNotes\(\)/);
+  assert.match(shutdown, /Promise\.resolve\(\)\.then\(\(\) => remoteNotes\?\.close\(\)\)/);
   assert.match(shutdown, /Promise\.resolve\(\)\.then\(\(\) => uiPreferencesStore\?\.flush\(\)\)/);
+  assert.match(shutdown, /Promise\.resolve\(\)\.then\(\(\) => notesShareSettingsStore\?\.flush\(\)\)/);
   assert.match(shutdown, /Promise\.resolve\(\)\.then\(\(\) => llmSettingsStore\?\.flush\(\)\)/);
   assert.match(shutdown, /for \(const controller of activeLlmModelRequests\)\s*controller\.abort\(\)/);
-  assert.match(shutdown, /await flushRendererNotes\(\);[\s\S]*?notesStore\?\.flush\(\)/);
   assert.match(shutdown, /Promise\.resolve\(\)\.then\(\(\) => s3SyncRuntime\?\.shutdown\(\)\)/);
-  assert.match(main, /window\.on\('close',[\s\S]*?event\.preventDefault\(\)[\s\S]*?requestQuitAfterRuntimeShutdown\(\)/);
+  assert.doesNotMatch(shutdown, /notesStore\?\.flush|notesTreeStore\?\.flush|notesTreeViewStore\?\.flush/);
+  assert.match(main, /app\.on\('before-quit',[\s\S]*?event\.preventDefault\(\)[\s\S]*?requestQuitAfterRuntimeShutdown\(\)/);
   assert.match(main, /ipcMain\.on\(IPC_CHANNELS\.notesFlushResult/);
   assert.match(main, /cleanup:\s*shutdownRuntimesForQuit/);
   assert.match(main, /process\.once\('SIGINT'[\s\S]*?requestQuitAfterRuntimeShutdown\(true\)/);

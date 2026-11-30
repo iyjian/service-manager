@@ -12,8 +12,6 @@ import type {
   NotesTreeNode,
   NotesWorkspaceDelta,
   NotesWorkspaceSnapshot,
-  NotesSyncGuardState,
-  S3SyncState,
 } from '../../shared/types';
 import { basicSetup, EditorView } from 'codemirror';
 import { javascript, javascriptLanguage, typescriptLanguage } from '@codemirror/lang-javascript';
@@ -650,18 +648,12 @@ export class NotesPage {
   private readonly sidebarWidthSaveTasks = new Set<Promise<void>>();
   private readonly persistentApplyIds = new Set<string>();
   private active = false;
-  private syncGuard: NotesSyncGuardState = { status: 'checking', editable: false };
   private syncCheckTimer: number | undefined;
   private syncCheckPending = false;
-  private syncActionPending = false;
-  private hasRemoteNotes = false;
-  private cloudSyncState?: S3SyncState;
   private notesServerState?: import('../../shared/types').NotesServerStatus;
   private readonly cloudStatus = requireElement<HTMLElement>('#notes-cloud-status');
   private readonly syncBanner = requireElement<HTMLElement>('#notes-sync-banner');
   private readonly syncMessage = requireElement<HTMLElement>('#notes-sync-message');
-  private readonly syncButton = requireElement<HTMLButtonElement>('#notes-sync-button');
-  private readonly offlineEditButton = requireElement<HTMLButtonElement>('#notes-offline-edit-button');
   private findOpen = false;
   private findMatches: readonly NotesFindMatch[] = [];
   private findActiveIndex = -1;
@@ -672,18 +664,7 @@ export class NotesPage {
   constructor() {
     window.notesServerApi?.onStatus(state => { this.notesServerState = state; this.updateCloudStatus(); });
     void window.notesServerApi?.status().then(state => { this.notesServerState = state; this.updateCloudStatus(); }).catch(() => undefined);
-    window.settingsApi.onNotesSyncGuardChanged((state) => this.applySyncGuard(state));
-    window.settingsApi.onS3SyncStateChanged((state) => {
-      this.cloudSyncState = state;
-      this.updateCloudStatus();
-    });
-    void window.settingsApi.getS3SyncSettings().then((settings) => {
-      this.cloudSyncState ??= settings.syncState;
-      this.updateCloudStatus();
-    }).catch(() => undefined);
-    this.syncButton.addEventListener('click', () => void this.runSyncAction(false));
-    window.addEventListener('focus', () => { if (window.notesServerApi) void window.notesServerApi.status().then(state => { if (state.enabled) void this.checkRemoteNotes(); }); });
-    this.offlineEditButton.addEventListener('click', () => void this.runSyncAction(true));
+    window.addEventListener('focus', () => { void this.checkRemoteNotes(); });
     this.contentHost.dataset.theme = this.editorTheme;
     this.setSidebarWidth(this.sidebarWidth);
     this.updateEditorEmptyState();
@@ -787,7 +768,6 @@ export class NotesPage {
     this.editorReleaseGeneration += 1;
     this.mountEditors();
     void this.ensureLoaded();
-    this.applySyncGuard({ status: 'checking', editable: false });
     void this.checkRemoteNotes();
     if (this.syncCheckTimer === undefined) {
       this.syncCheckTimer = window.setInterval(() => void this.checkRemoteNotes(), 5_000);
@@ -813,7 +793,6 @@ export class NotesPage {
     this.tabList.replaceChildren();
     this.renderedTabButtonsById.clear();
     void this.flush().then(() => {
-      void window.settingsApi.uploadNotesOnLeave().catch(() => undefined);
       if (this.active || releaseGeneration !== this.editorReleaseGeneration) return;
       this.releaseEditorResources();
     }).catch(() => {
@@ -834,89 +813,41 @@ export class NotesPage {
     }
   }
 
-  private applySyncGuard(state: NotesSyncGuardState): void {
-    if (this.notesServerState?.enabled) state = { status: 'ready', editable: true };
-    this.syncGuard = state;
-    if (state.status !== 'checking') this.hasRemoteNotes = state.status !== 'not-configured';
-    const messages: Record<NotesSyncGuardState['status'], string> = {
-      'not-configured': '', ready: '', checking: this.hasRemoteNotes ? 'Checking remote Notes before editing…' : '',
-      'remote-updated': 'Remote Notes have changed. Sync before editing.',
-      offline: state.editable
-        ? 'Editing offline at your own risk. If another device changes Notes, sync will be blocked.'
-        : 'Cannot verify remote Notes. Editing offline may cause changes that cannot be synced.',
-      diverged: 'Cannot sync: local and remote Notes have both changed. Both copies are preserved. Editing is locked.',
-    };
-    this.syncMessage.textContent = messages[state.status];
-    this.syncMessage.title = this.syncMessage.textContent;
-    this.syncBanner.classList.toggle('hidden', !messages[state.status]);
-    this.syncButton.classList.toggle('hidden', state.status !== 'remote-updated' && state.status !== 'offline');
-    this.syncButton.textContent = state.status === 'offline' ? 'Retry check' : 'Sync';
-    this.syncButton.disabled = this.syncActionPending;
-    this.offlineEditButton.classList.toggle('hidden', state.status !== 'offline' || state.editable);
-    this.offlineEditButton.disabled = this.syncActionPending;
-    this.contentHost.inert = !state.editable;
-    this.languageControl.inert = !state.editable;
-    this.nameInput.readOnly = !state.editable;
-    this.newButton.inert = !state.editable;
-    if (this.emptyCreateButton) this.emptyCreateButton.disabled = this.creating || !state.editable;
-    this.pageRoot.dataset.syncLocked = String(!state.editable);
-    if (!state.editable) this.closeLanguageMenu();
-    this.updateCloudStatus();
-  }
+  private get serverConnected(): boolean { return this.notesServerState?.connected === true; }
 
   private updateCloudStatus(): void {
-    if (this.notesServerState?.enabled) {
-      const state = this.notesServerState;
-      this.cloudStatus.classList.remove('hidden');
-      this.cloudStatus.textContent = `Notes Server · ${state.connected ? 'Connected' : 'Disconnected'}${state.pendingDrafts ? ` · ${state.pendingDrafts} local draft(s)` : ''}`;
-      this.cloudStatus.title = state.message;
-      return;
-    }
-    const cloud = this.cloudSyncState;
-    this.cloudStatus.classList.toggle('hidden', !this.hasRemoteNotes);
-    if (!this.hasRemoteNotes) return;
-    const local = this.saveErrorNoteIds.size > 0 ? 'Local save failed'
-      : this.notes.some((note) => this.isDirty(note.id)) ? 'Saving locally…' : 'Saved locally';
-    const status = this.syncGuard.status === 'diverged' ? 'Cloud sync blocked'
-      : this.syncGuard.status === 'remote-updated' ? 'Remote update available'
-        : cloud?.status === 'syncing' ? (cloud.phase === 'uploading' ? 'Uploading…' : 'Checking cloud…')
-          : cloud?.pending ? 'Cloud sync pending' : cloud?.status === 'synced' ? 'Cloud synced' : 'Cloud not yet verified';
-    this.cloudStatus.textContent = `${local} · ${status}`;
-    this.cloudStatus.title = this.cloudStatus.textContent
-      + (cloud?.lastSyncedAt ? `\nLast sync: ${new Date(cloud.lastSyncedAt).toLocaleString()}` : '');
+    const state = this.notesServerState;
+    this.cloudStatus.classList.remove('hidden');
+    this.cloudStatus.textContent = `Notes Server · ${state?.connected ? 'Connected' : 'Disconnected'}${state?.pendingDrafts ? ` · ${state.pendingDrafts} local draft(s)` : ''}${state?.pendingRequests ? ' · unconfirmed write' : ''}`;
+    this.cloudStatus.title = state?.message ?? 'Connecting to Notes Server…';
   }
 
   private serverRevision: number | undefined;
 
   private async checkRemoteNotes(): Promise<void> {
-    if (!this.active || this.syncCheckPending || this.syncActionPending) return;
+    if (!this.active || this.syncCheckPending) return;
     this.syncCheckPending = true;
     try {
-      this.notesServerState = await window.notesServerApi?.status();
-      if (this.notesServerState?.enabled) {
-        const state = await window.notesServerApi.poll();
-        this.notesServerState = state;
-        this.applySyncGuard({ status: 'ready', editable: true });
-        this.updateCloudStatus();
-        this.syncMessage.textContent = state.connected ? (state.pendingDrafts ? 'Local drafts are pending. Resolve save conflicts before switching storage.' : '') : 'Disconnected · edits are saved as local drafts.';
-        this.syncMessage.title = this.syncMessage.textContent;
-        this.syncBanner.classList.toggle('hidden', !this.syncMessage.textContent);
-        this.newButton.disabled = !state.connected || this.creating;
-        if (state.connected) {
-          const changed = this.serverRevision !== state.revision;
-          if (this.notes.some(note => this.isDirty(note.id))) await this.flushAllPendingSaves();
-          else if (changed && !state.pendingDrafts && await this.refreshServerWorkspace()) {
-            this.serverRevision = state.revision;
-          }
-        }
-        return;
+      const state = await window.notesServerApi.poll();
+      this.notesServerState = state;
+      this.updateCloudStatus();
+      this.syncMessage.textContent = state.connected
+        ? (state.pendingDrafts
+          ? 'Local drafts are pending. Resolve save conflicts before changing the server connection.'
+          : state.pendingRequests ? 'Recovering an unconfirmed server write…' : '')
+        : 'Disconnected · edits are saved as local drafts.';
+      this.syncMessage.title = this.syncMessage.textContent;
+      this.syncBanner.classList.toggle('hidden', !this.syncMessage.textContent);
+      this.newButton.disabled = !state.connected || this.creating;
+      if (state.connected) {
+        const changed = this.serverRevision !== state.revision;
+        if (this.notes.some(note => this.isDirty(note.id))) await this.flushAllPendingSaves();
+        else if (changed && !state.pendingDrafts && !state.pendingRequests && await this.refreshServerWorkspace()) this.serverRevision = state.revision;
       }
-      // Flush drafts while still permitted, so hash comparisons include recent typing.
-      if (this.syncGuard.editable) await this.flush();
-      this.applySyncGuard(await window.settingsApi.checkNotesSync());
     } catch (error) {
-      // A failed IPC/save is not evidence that S3 is offline: never offer a bypass.
-      this.syncMessage.textContent = error instanceof Error ? error.message : 'Unable to check Notes. Retry by reopening Notes.';
+      if (this.notesServerState) this.notesServerState = { ...this.notesServerState, connected: false };
+      this.updateCloudStatus();
+      this.syncMessage.textContent = toErrorMessage(error);
       this.syncMessage.title = this.syncMessage.textContent;
       this.syncBanner.classList.remove('hidden');
     } finally { this.syncCheckPending = false; }
@@ -988,25 +919,6 @@ export class NotesPage {
     }
     if (this.searchInput.value.trim()) this.queueSearchRender();
     return true;
-  }
-
-  private async runSyncAction(offline: boolean): Promise<void> {
-    if (this.syncActionPending) return;
-    this.syncActionPending = true;
-    this.applySyncGuard(this.syncGuard);
-    try {
-      if (offline) {
-        this.applySyncGuard(await window.settingsApi.allowOfflineNotesEditing());
-      } else {
-        if (this.syncGuard.status === 'remote-updated') await window.settingsApi.syncAllDataToS3();
-        this.applySyncGuard(await window.settingsApi.checkNotesSync());
-      }
-    } catch (error) {
-      toast(error instanceof Error ? error.message : 'Notes sync failed.', 'error');
-    } finally {
-      this.syncActionPending = false;
-      this.applySyncGuard(this.syncGuard);
-    }
   }
 
   requestEditorMeasure(): void {
@@ -2320,7 +2232,7 @@ export class NotesPage {
         create.type = 'button';
         create.className = 'btn btn-secondary btn-sm';
         create.textContent = this.creating ? 'Creating…' : 'New note';
-        create.disabled = this.creating || !this.syncGuard.editable;
+        create.disabled = this.creating || !this.serverConnected;
         create.addEventListener('click', () => void this.createNote(null));
         this.emptyCreateButton = create;
         content.append(title, hint, create);
@@ -3457,16 +3369,12 @@ export class NotesPage {
     const ids = new Set([...this.saveTimers.keys(), ...this.notes.filter((note) => this.isDirty(note.id)).map((note) => note.id)]);
     await Promise.all([...ids].map((id) => this.flushNote(id)));
     if (this.notes.some((note) => !this.deletedIds.has(note.id) && this.isDirty(note.id))) {
-      if (window.notesServerApi && (await window.notesServerApi.status()).enabled) {
-        for (const note of this.notes.filter(note => !this.deletedIds.has(note.id) && this.isDirty(note.id))) {
-          const expected = this.persistedNotes.get(note.id);
-          if (!expected || !await window.notesServerApi.preserveDraft(note.id, cloneNote(expected), {
-            name: note.name, content: note.content, language: note.language, tags: [...note.tags],
-          })) throw new Error('The local draft could not be saved.');
-        }
-        return;
+      for (const note of this.notes.filter(note => !this.deletedIds.has(note.id) && this.isDirty(note.id))) {
+        const expected = this.persistedNotes.get(note.id);
+        if (!expected || !await window.notesServerApi.preserveDraft(note.id, cloneNote(expected), {
+          name: note.name, content: note.content, language: note.language, tags: [...note.tags],
+        })) throw new Error('The local draft could not be saved.');
       }
-      throw new Error('Some notes could not be saved. Fix the save error before syncing.');
     }
   }
 
@@ -3482,7 +3390,7 @@ export class NotesPage {
   }
 
   private async moveNote(noteId: string, parentId: string | null, beforeNoteId?: string): Promise<void> {
-    if (!this.syncGuard.editable) return;
+    if (!this.serverConnected) return;
     if (!isValidNoteTreeParent(this.treeNodes, noteId, parentId)) {
       toast('A Note cannot be moved into its own subtree.', 'error');
       this.renderList(noteId);
@@ -3509,7 +3417,7 @@ export class NotesPage {
   private updateCreateFeedback(message = ''): void {
     this.createStatus.textContent = message;
     this.createStatus.classList.toggle('hidden', !this.creating);
-    this.newButton.disabled = this.creating || !this.loaded;
+    this.newButton.disabled = this.creating || !this.loaded || !this.serverConnected;
     this.newButton.setAttribute('aria-busy', String(this.creating));
     this.newButton.title = this.creating ? 'Creating Note…' : 'New root Note';
     this.newButton.setAttribute('aria-label', this.newButton.title);
@@ -3518,20 +3426,20 @@ export class NotesPage {
       button.disabled = this.creating;
     }
     if (this.emptyCreateButton) {
-      this.emptyCreateButton.disabled = this.creating || !this.syncGuard.editable;
+      this.emptyCreateButton.disabled = this.creating || !this.serverConnected;
       this.emptyCreateButton.textContent = this.creating ? 'Creating…' : 'New note';
     }
   }
 
   private async createNote(parentId: string | null): Promise<void> {
-    if (!this.syncGuard.editable) return;
+    if (!this.serverConnected) return;
     if (this.creating) return;
     const selectionIntentVersion = this.selectionVersion;
     this.creating = true;
     this.updateCreateFeedback('Preparing new Note…');
     try {
       await this.ensureLoaded();
-      if (!this.loaded || !this.syncGuard.editable) return;
+      if (!this.loaded || !this.serverConnected) return;
       this.updateCreateFeedback('Waiting for uploads…');
       await this.waitForEditorUploads();
       this.updateCreateFeedback('Saving changes…');
@@ -4039,7 +3947,7 @@ export class NotesPage {
   }
 
   private async deleteNote(id: string): Promise<void> {
-    if (!this.syncGuard.editable) return;
+    if (!this.serverConnected) return;
     if (this.deletingNoteIds.has(id)) return;
     this.deletingNoteIds.add(id);
     this.renderList(id);

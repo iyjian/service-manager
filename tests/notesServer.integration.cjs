@@ -15,56 +15,113 @@ async function fixture(t) {
     const response = await fetch(base + route, { method: input === undefined ? 'GET' : 'POST', headers: { Authorization: `Bearer ${auth}`, 'Content-Type': 'application/json' }, body: input === undefined ? undefined : JSON.stringify(input) });
     return { status: response.status, data: response.headers.get('content-type').includes('json') ? await response.json() : Buffer.from(await response.arrayBuffer()) };
   };
-  const migrate = (notes = [note()], tree = notes.map((n, order) => ({ noteId: n.id, parentId: null, order }))) => call('/v1/import', {
-    requestId: randomUUID(), expectedRevision: 0, workspace: { notes, tombstones: [], tree: { schemaVersion: 1, nodes: tree } },
+  const seed = (notes = [note()], tree = notes.map((n, order) => ({ noteId: n.id, parentId: null, order }))) => call('/v1/transactions', {
+    requestId: randomUUID(), expectedRevision: 0, upserts: notes, deletedIds: [], tombstones: [], tree: { schemaVersion: 1, nodes: tree },
   });
-  return { call, migrate, directory };
+  return { call, seed, directory };
 }
 test('API requires authentication and exposes a stable identity', async t => {
   const f = await fixture(t); assert.equal((await f.call('/v1/health', undefined, 'bad')).status, 401);
   const health = await f.call('/v1/health'); assert.equal(health.data.protocol, 1); assert.equal(health.data.vaultSchema, 3); assert.equal(health.data.revision, 0);
   assert.equal((await f.call('/v1/workspace')).data.instanceId, health.data.instanceId);
 });
-test('migration preserves IDs and hierarchy and cannot overwrite a populated server', async t => {
+test('a bulk transaction seeds IDs and hierarchy in an empty workspace', async t => {
   const f = await fixture(t); const notes = [note('a'), note('b')];
-  assert.equal((await f.migrate(notes, [{ noteId: 'a', parentId: null, order: 0 }, { noteId: 'b', parentId: 'a', order: 0 }])).status, 200);
-  const workspace = (await f.call('/v1/workspace')).data; assert.deepEqual(workspace.notes, notes); assert.equal(workspace.tree.nodes[1].parentId, 'a');
-  assert.equal((await f.migrate()).status, 409); assert.deepEqual((await f.call('/v1/workspace')).data, workspace);
+  assert.equal((await f.seed(notes, [{ noteId: 'a', parentId: null, order: 0 }, { noteId: 'b', parentId: 'a', order: 0 }])).status, 200);
+  const workspace = (await f.call('/v1/workspace')).data;
+  assert.equal(workspace.revision, 1); assert.deepEqual(workspace.notes, notes); assert.equal(workspace.tree.nodes[1].parentId, 'a');
 });
-test('invalid trees and duplicate IDs do not partially import', async t => {
-  const f = await fixture(t); assert.equal((await f.migrate([note('a'), note('a')])).status, 400);
-  assert.equal((await f.migrate([note('a'), note('b')], [{ noteId: 'a', parentId: 'b', order: 0 }, { noteId: 'b', parentId: 'a', order: 0 }])).status, 400);
-  assert.equal((await f.call('/v1/workspace')).data.revision, 0);
+test('invalid trees and duplicate IDs roll back the entire bulk transaction', async t => {
+  const f = await fixture(t);
+  assert.equal((await f.seed([note('a'), note('a')])).status, 400);
+  assert.equal((await f.seed([note('a'), note('b')], [{ noteId: 'a', parentId: 'b', order: 0 }, { noteId: 'b', parentId: 'a', order: 0 }])).status, 400);
+  const workspace = (await f.call('/v1/workspace')).data;
+  assert.equal(workspace.revision, 0); assert.deepEqual(workspace.notes, []); assert.deepEqual(workspace.tree.nodes, []);
 });
 test('transaction retries are idempotent and concurrent writes conflict', async t => {
-  const f = await fixture(t); await f.migrate();
+  const f = await fixture(t); assert.equal((await f.seed()).status, 200);
   const payload = { requestId: randomUUID(), expectedRevision: 1, upserts: [note('one', 'edited')], deletedIds: [] };
-  assert.equal((await f.call('/v1/transactions', payload)).data.revision, 2);
-  assert.equal((await f.call('/v1/transactions', payload)).data.revision, 2);
+  const committed = await f.call('/v1/transactions', payload); assert.equal(committed.data.revision, 2);
+  const replayed = await f.call('/v1/transactions', payload);
+  assert.equal(replayed.data.revision, 2); assert.equal(replayed.data.replayed, true);
   assert.equal((await f.call('/v1/transactions', { ...payload, upserts: [note('one', 'other')] })).status, 409);
+  assert.equal((await f.call('/v1/workspace')).data.notes[0].content, 'edited');
   const results = await Promise.all(['left', 'right'].map(content => f.call('/v1/transactions', { requestId: randomUUID(), expectedRevision: 2, upserts: [note('one', content)], deletedIds: [] })));
   assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
+  const workspace = (await f.call('/v1/workspace')).data;
+  assert.equal(workspace.revision, 3); assert.ok(['left', 'right'].includes(workspace.notes[0].content));
 });
 test('transaction validation rolls back all changes', async t => {
-  const f = await fixture(t); await f.migrate(); const before = (await f.call('/v1/workspace')).data;
+  const f = await fixture(t); assert.equal((await f.seed()).status, 200); const before = (await f.call('/v1/workspace')).data;
   assert.equal((await f.call('/v1/transactions', { requestId: randomUUID(), expectedRevision: 1, deletedIds: ['one'], upserts: [] })).status, 400);
   assert.deepEqual((await f.call('/v1/workspace')).data, before);
 });
-test('CRUD endpoints support search, moving and guarded subtree deletion', async t => {
-  const f = await fixture(t); await f.migrate([note('one', '中文笔记')]);
+test('semantic CRUD endpoints support search, moving and guarded subtree deletion', async t => {
+  const f = await fixture(t); assert.equal((await f.seed([note('one', '中文笔记')])).status, 200);
   assert.deepEqual((await f.call('/v1/search?q=' + encodeURIComponent('中文'))).data, ['one']);
   assert.equal((await f.call('/v1/notes/one')).data.content, '中文笔记');
-  await f.call('/v1/notes/create', { requestId: randomUUID(), expectedRevision: 1, parentId: 'one' });
-  const workspace = (await f.call('/v1/workspace')).data; const child = workspace.notes.find(n => n.id !== 'one');
-  assert.equal((await f.call('/v1/notes/update', { requestId: randomUUID(), expectedRevision: 2, id: child.id, draft: { name: 'Child', content: 'edit', tags: [], language: 'markdown' } })).status, 200);
-  assert.equal((await f.call('/v1/notes/move', { requestId: randomUUID(), expectedRevision: 3, id: child.id, parentId: null })).status, 200);
+  const created = await f.call('/v1/notes/create', { requestId: randomUUID(), expectedRevision: 1, parentId: 'one' });
+  assert.equal(created.status, 200); assert.equal(typeof created.data.result.noteId, 'string');
+  const workspace = (await f.call('/v1/workspace')).data; const child = workspace.notes.find(n => n.id === created.data.result.noteId);
+  assert.ok(child); assert.equal(workspace.tree.nodes.find(node => node.noteId === child.id).parentId, 'one');
+  const updated = await f.call('/v1/notes/update', {
+    requestId: randomUUID(), expectedRevision: 2, id: child.id, expectedNote: child,
+    draft: { name: 'Child', content: 'edit', tags: [], language: 'markdown' },
+  });
+  assert.equal(updated.status, 200); assert.equal(updated.data.result.noteId, child.id);
+  assert.equal((await f.call('/v1/notes/move', { requestId: randomUUID(), expectedRevision: 3, noteId: child.id, parentId: null })).status, 200);
   assert.deepEqual((await f.call('/v1/notes/delete-preview', { id: 'one' })).data, ['one']);
+  const beforeRejectedDelete = (await f.call('/v1/workspace')).data;
   assert.equal((await f.call('/v1/notes/delete', { requestId: randomUUID(), expectedRevision: 4, id: 'one', expectedIds: [] })).status, 409);
+  assert.deepEqual((await f.call('/v1/workspace')).data, beforeRejectedDelete);
   assert.equal((await f.call('/v1/notes/delete', { requestId: randomUUID(), expectedRevision: 4, id: 'one', expectedIds: ['one'] })).status, 200);
-  const remaining = (await f.call('/v1/workspace')).data; assert.equal(remaining.notes.length, 1); assert.equal(remaining.tombstones[0].id, 'one');
+  const remaining = (await f.call('/v1/workspace')).data;
+  assert.equal(remaining.revision, 5); assert.deepEqual(remaining.notes.map(n => n.id), [child.id]); assert.equal(remaining.tombstones[0].id, 'one');
 });
+test('semantic updates reject a stale expectedNote without changing the workspace', async t => {
+  const f = await fixture(t); assert.equal((await f.seed()).status, 200);
+  const before = (await f.call('/v1/workspace')).data;
+  const stale = { ...note(), content: 'stale editor base' };
+  const result = await f.call('/v1/notes/update', {
+    requestId: randomUUID(), expectedRevision: 1, id: 'one', expectedNote: stale,
+    draft: { name: 'one', content: 'must not be saved', tags: [], language: 'markdown' },
+  });
+  assert.equal(result.status, 409); assert.deepEqual((await f.call('/v1/workspace')).data, before);
+});
+test('an invalid concurrent placement is a definite rejection and does not block later writes', async t => {
+  const f = await fixture(t); assert.equal((await f.seed()).status, 200);
+  const rejected = await f.call('/v1/notes/create', { requestId: randomUUID(), expectedRevision: 1, parentId: 'missing' });
+  assert.equal(rejected.status, 400); assert.equal((await f.call('/v1/workspace')).data.revision, 1);
+  const accepted = await f.call('/v1/notes/create', { requestId: randomUUID(), expectedRevision: 1, parentId: 'one' });
+  assert.equal(accepted.status, 200); assert.equal((await f.call('/v1/workspace')).data.revision, 2);
+});
+
+test('semantic replay returns the original create, update and recovery results', async t => {
+  const f = await fixture(t); assert.equal((await f.seed()).status, 200);
+  const create = { requestId: randomUUID(), expectedRevision: 1, parentId: 'one' };
+  const created = await f.call('/v1/notes/create', create); assert.equal(created.status, 200);
+  const createdReplay = await f.call('/v1/notes/create', create);
+  assert.equal(createdReplay.data.replayed, true); assert.deepEqual(createdReplay.data.result, created.data.result);
+  const childId = created.data.result.noteId;
+  const workspace = (await f.call('/v1/workspace')).data; const child = workspace.notes.find(item => item.id === childId);
+  const update = {
+    requestId: randomUUID(), expectedRevision: 2, id: childId, expectedNote: child,
+    draft: { name: 'Child', content: 'edited', tags: [], language: 'markdown' },
+  };
+  const updated = await f.call('/v1/notes/update', update); assert.equal(updated.status, 200);
+  assert.deepEqual((await f.call('/v1/notes/update', update)).data.result, updated.data.result);
+  const recovery = {
+    requestId: randomUUID(), expectedRevision: 3, onConflict: 'copy',
+    recoveries: [{ originalId: 'one', expectedNote: { ...note(), content: 'stale base' }, draft: { name: 'Recovered', content: 'draft', tags: [], language: 'markdown' } }],
+  };
+  const recovered = await f.call('/v1/notes/recover-drafts', recovery); assert.equal(recovered.status, 200);
+  const recoveredReplay = await f.call('/v1/notes/recover-drafts', recovery);
+  assert.equal(recoveredReplay.data.replayed, true); assert.deepEqual(recoveredReplay.data.result, recovered.data.result);
+  assert.equal((await f.call('/v1/workspace')).data.revision, 4);
+});
+
 test('backup download is a valid SQLite database and rejects traversal', async t => {
-  const f = await fixture(t); await f.migrate();
+  const f = await fixture(t); assert.equal((await f.seed()).status, 200);
   const result = await f.call('/v1/backups', {}); assert.equal(result.status, 200);
   const downloaded = await f.call('/v1/backups/' + result.data.name); assert.equal(downloaded.data.subarray(0, 15).toString(), 'SQLite format 3');
   const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(path.join(f.directory, 'backups', result.data.name), { readOnly: true });
@@ -83,7 +140,7 @@ test('upgrading an existing v1 database preserves content, hierarchy, identity a
   const db = new DatabaseSync(path.join(directory, 'notes.sqlite3'));
   db.exec('PRAGMA user_version=1; CREATE TABLE workspace (id INTEGER PRIMARY KEY CHECK(id=1), data TEXT NOT NULL); CREATE TABLE requests (id TEXT PRIMARY KEY, hash TEXT NOT NULL, revision INTEGER NOT NULL);');
   db.prepare('INSERT INTO workspace VALUES(1,?)').run(JSON.stringify(existing));
-  db.prepare('INSERT INTO requests VALUES(?,?,?)').run(payload.requestId, require('node:crypto').createHash('sha256').update(JSON.stringify(payload)).digest('hex'), 8);
+  db.prepare('INSERT INTO requests (id, hash, revision) VALUES(?,?,?)').run(payload.requestId, require('node:crypto').createHash('sha256').update(JSON.stringify({ route: '/v1/transactions', input: payload })).digest('hex'), 8);
   db.close();
   for (let restart = 0; restart < 2; restart++) {
     const instance = await startNotesServer({ directory, token, port: 0, version: '0.3.91' });
@@ -92,7 +149,8 @@ test('upgrading an existing v1 database preserves content, hierarchy, identity a
       const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
       assert.deepEqual(await (await fetch(`${base}/v1/workspace`, { headers })).json(), existing);
       const result = await fetch(`${base}/v1/transactions`, { method: 'POST', headers, body: JSON.stringify(payload) });
-      assert.equal(result.status, 200); assert.equal((await result.json()).revision, 8);
+      assert.equal(result.status, 200); const replay = await result.json();
+      assert.equal(replay.revision, 8); assert.equal(replay.replayed, true);
       assert.equal((await (await fetch(`${base}/v1/health`, { headers })).json()).revision, 8);
     } finally { await instance.close(); }
   }

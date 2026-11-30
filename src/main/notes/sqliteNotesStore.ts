@@ -8,7 +8,6 @@ import type { Note, NoteDraft } from '../../shared/types';
 import {
   NOTE_LIMITS,
   NOTES_SCHEMA_VERSION,
-  NotesStore,
   normalizeNoteDraft,
   normalizeNoteSnapshot,
   rankNoteIdsForSearch,
@@ -16,16 +15,11 @@ import {
   type NoteTombstone,
 } from './notesStore';
 import { NotesTreeStore, type NotesTreeSnapshot } from './notesTreeStore';
-import { NotesTreeViewStore } from './notesTreeViewStore';
-import { NotesWorkspaceApplyCoordinator } from './notesWorkspaceApply';
-
-export const NOTES_DATABASE_MAX_BYTES = 128 * 1024 * 1024;
 
 const DATABASE_VERSION = 1;
 const APPLICATION_ID = 0x534d4e31;
-const SQLITE_HEADER = Buffer.from('SQLite format 3\0', 'ascii');
 const MAX_NOTE_ROW_BYTES = 8 * 1024 * 1024;
-// Exact definitions also form the import allowlist. No stored SQL is executed.
+// Exact definitions form the schema allowlist. No stored SQL is executed.
 const SCHEMA = {
   notes: 'CREATE TABLE notes (id TEXT PRIMARY KEY NOT NULL, data TEXT NOT NULL) WITHOUT ROWID',
   tombstones: 'CREATE TABLE tombstones (id TEXT PRIMARY KEY NOT NULL, deleted_at TEXT NOT NULL) WITHOUT ROWID',
@@ -54,7 +48,7 @@ function compareIds(left: { id: string }, right: { id: string }): number {
   return left.id < right.id ? -1 : left.id > right.id ? 1 : 0;
 }
 
-// Keep the legacy replacement contract without exposing its file-format parsers.
+// Validate a complete workspace replacement before opening a transaction.
 function replacement(value: unknown, tombstoneValue?: unknown): Pick<DatabaseState, 'notes' | 'tombstones'> {
   if (!record(value) || value.schemaVersion !== NOTES_SCHEMA_VERSION || !Array.isArray(value.notes)) {
     throw new Error('Synced Notes data is invalid.');
@@ -173,9 +167,8 @@ async function readState(db: Database.Database): Promise<DatabaseState> {
   const tombstones = db.prepare('SELECT id, deleted_at AS deletedAt FROM tombstones LIMIT ?').all(NOTE_LIMITS.tombstones + 1);
   const state = replacement({ schemaVersion: NOTES_SCHEMA_VERSION, notes }, tombstones);
   const rawTree = readTree(db);
-  // Reuse the legacy parser/repair rules, including the temporary Notes/tree
-  // mismatch allowed while the workspace journal is being recovered.
-  const validator = new NotesTreeStore('', {
+  // Allow the temporary Notes/tree mismatch while the workspace journal is recovered.
+  const validator = new NotesTreeStore({
     read: async () => rawTree,
     write: async () => undefined,
   });
@@ -206,8 +199,8 @@ function writeReplacement(db: Database.Database, state: Pick<DatabaseState, 'not
   for (const item of state.tombstones) upsertTombstone.run(item.id, item.deletedAt);
 }
 
-/** Main-process SQLite storage. NotesStore remains the legacy migration reader. */
-export class SqliteNotesStore extends NotesStore {
+/** Main-process SQLite cache with no legacy-file fallback. */
+export class SqliteNotesStore {
   readonly databasePath: string;
   private database: Database.Database | undefined;
   private sqlQueue: Promise<void> = Promise.resolve();
@@ -218,11 +211,10 @@ export class SqliteNotesStore extends NotesStore {
   private readonly searchContents = new Map<string, { content: string; language: Note['language']; text: string }>();
 
   constructor(private readonly userDataPath: string) {
-    super(path.join(userDataPath, 'notes-v4'));
     this.databasePath = path.join(userDataPath, 'notes.sqlite3');
   }
 
-  override load(): Promise<void> {
+  load(): Promise<void> {
     return this.serialize(async () => {
       if (this.database) return;
       await privateDirectory(this.userDataPath);
@@ -232,7 +224,7 @@ export class SqliteNotesStore extends NotesStore {
           throw new Error('Notes database is missing but recovery files remain.');
         }
       }
-      if (!exists) await this.migrateLegacy();
+      if (!exists) await this.createFreshDatabase();
       const db = new Database(this.databasePath, { fileMustExist: true, timeout: 5_000 });
       try {
         configureReader(db);
@@ -253,7 +245,7 @@ export class SqliteNotesStore extends NotesStore {
     });
   }
 
-  override list(): Note[] {
+  list(): Note[] {
     const db = this.connection();
     const version = db.pragma('data_version', { simple: true }) as number;
     if (!this.listCache || version !== this.cacheDataVersion) {
@@ -292,13 +284,13 @@ export class SqliteNotesStore extends NotesStore {
     });
   }
 
-  override get(id: string): Note | undefined {
+  get(id: string): Note | undefined {
     const normalizedId = noteId(id);
     const row = this.connection().prepare('SELECT id, data FROM notes WHERE id = ?').get(normalizedId);
     return row ? readNote(row) : undefined;
   }
 
-  override create(): Promise<Note> {
+  create(): Promise<Note> {
     return this.serialize(() => {
       const db = this.connection();
       return db.transaction(() => {
@@ -319,7 +311,7 @@ export class SqliteNotesStore extends NotesStore {
     });
   }
 
-  override async update(id: string, draft: NoteDraft): Promise<Note> {
+  async update(id: string, draft: NoteDraft): Promise<Note> {
     const normalizedId = noteId(id);
     const normalizedDraft = normalizeNoteDraft(draft);
     return this.serialize(() => this.connection().transaction(() => {
@@ -329,7 +321,7 @@ export class SqliteNotesStore extends NotesStore {
     }).immediate());
   }
 
-  override async compareAndUpdate(id: string, expectedNote: Note, draft: NoteDraft): Promise<Note> {
+  async compareAndUpdate(id: string, expectedNote: Note, draft: NoteDraft): Promise<Note> {
     const normalizedId = noteId(id);
     const expected = normalizeNoteSnapshot(expectedNote);
     const normalizedDraft = normalizeNoteDraft(draft);
@@ -343,9 +335,9 @@ export class SqliteNotesStore extends NotesStore {
     }).immediate());
   }
 
-  override async delete(id: string): Promise<void> { await this.deleteMany([id]); }
+  async delete(id: string): Promise<void> { await this.deleteMany([id]); }
 
-  override deleteMany(ids: readonly string[]): Promise<string[]> {
+  deleteMany(ids: readonly string[]): Promise<string[]> {
     if (!Array.isArray(ids) || ids.length > NOTE_LIMITS.notes) throw new Error('Deleted Note IDs are invalid.');
     const requested = [...new Set(ids.map(noteId))].sort();
     return this.serialize(() => this.connection().transaction(() => {
@@ -366,25 +358,19 @@ export class SqliteNotesStore extends NotesStore {
     }).immediate());
   }
 
-  override async flush(): Promise<void> {
+  async flush(): Promise<void> {
     await this.treeStore?.flush();
     await this.sqlQueue;
   }
 
-  override recoverPendingApply(): Promise<boolean> {
-    // SQLite commits each replacement atomically. The workspace coordinator
-    // still recovers the Notes/tree boundary using its existing journal.
-    return this.serialize(() => { this.connection(); return false; });
-  }
+  exportSnapshot(): NotesSnapshot { return { schemaVersion: NOTES_SCHEMA_VERSION, notes: this.list() }; }
 
-  override exportSnapshot(): NotesSnapshot { return { schemaVersion: NOTES_SCHEMA_VERSION, notes: this.list() }; }
-
-  override exportTombstones(): NoteTombstone[] {
+  exportTombstones(): NoteTombstone[] {
     const rows = this.connection().prepare('SELECT id, deleted_at AS deletedAt FROM tombstones').all();
     return replacement({ schemaVersion: NOTES_SCHEMA_VERSION, notes: [] }, rows).tombstones;
   }
 
-  override replaceSnapshot(value: unknown, tombstoneValue?: unknown): Promise<void> {
+  replaceSnapshot(value: unknown, tombstoneValue?: unknown): Promise<void> {
     const state = replacement(value, tombstoneValue);
     return this.serialize(() => {
       const db = this.connection();
@@ -394,7 +380,7 @@ export class SqliteNotesStore extends NotesStore {
   }
 
   createTreeStore(): NotesTreeStore {
-    this.treeStore ??= new NotesTreeStore(path.join(this.userDataPath, 'notes-tree.json'), {
+    this.treeStore ??= new NotesTreeStore({
       read: () => this.serialize(() => readTree(this.connection())),
       write: (snapshot) => this.serialize(() => {
         const db = this.connection();
@@ -402,54 +388,6 @@ export class SqliteNotesStore extends NotesStore {
       }),
     });
     return this.treeStore;
-  }
-
-  async snapshotBytes(): Promise<Buffer> {
-    await this.flush();
-    return this.serialize(async () => {
-      const db = this.connection();
-      const temporaryDirectory = await fs.mkdtemp(path.join(this.userDataPath, '.notes-snapshot-'));
-      const temporaryPath = path.join(temporaryDirectory, 'notes.sqlite3');
-      let snapshot: Database.Database | undefined;
-      try {
-        await fs.writeFile(temporaryPath, '', { flag: 'wx', mode: 0o600 });
-        // SQLite backup includes committed WAL frames and closes its destination
-        // connection before resolving. Never copy the live database file.
-        await db.backup(temporaryPath);
-        snapshot = new Database(temporaryPath, { fileMustExist: true });
-        snapshot.pragma('trusted_schema = OFF');
-        snapshot.pragma('journal_mode = DELETE');
-        snapshot.close();
-        snapshot = undefined;
-        const size = (await fs.stat(temporaryPath)).size;
-        if (size > NOTES_DATABASE_MAX_BYTES) throw new Error('Notes database snapshot exceeds 128 MiB.');
-        return await fs.readFile(temporaryPath);
-      } finally {
-        try { snapshot?.close(); } finally { await fs.rm(temporaryDirectory, { recursive: true, force: true }); }
-      }
-    });
-  }
-
-  static async decodeSnapshot(bytes: Buffer, userDataPath: string): Promise<DatabaseState> {
-    if (!Buffer.isBuffer(bytes) || bytes.length > NOTES_DATABASE_MAX_BYTES
-      || bytes.length < 512 || !bytes.subarray(0, SQLITE_HEADER.length).equals(SQLITE_HEADER)) {
-      throw new Error('Notes database snapshot is invalid or exceeds 128 MiB.');
-    }
-    // Take ownership before the first await so the caller cannot mutate input
-    // between header validation and writing the private temporary file.
-    const input = Buffer.from(bytes);
-    await privateDirectory(userDataPath);
-    const temporaryDirectory = await fs.mkdtemp(path.join(userDataPath, '.notes-import-'));
-    let db: Database.Database | undefined;
-    try {
-      const temporaryPath = path.join(temporaryDirectory, 'notes.sqlite3');
-      await fs.writeFile(temporaryPath, input, { flag: 'wx', mode: 0o600 });
-      db = new Database(temporaryPath, { readonly: true, fileMustExist: true, timeout: 5_000 });
-      configureReader(db);
-      return await readState(db);
-    } finally {
-      try { db?.close(); } finally { await fs.rm(temporaryDirectory, { recursive: true, force: true }); }
-    }
   }
 
   async close(): Promise<void> {
@@ -485,20 +423,8 @@ export class SqliteNotesStore extends NotesStore {
     return next;
   }
 
-  private async migrateLegacy(): Promise<void> {
-    const legacy = new NotesStore(path.join(this.userDataPath, 'notes-v4'));
-    await legacy.load();
-    const activeIds = legacy.list().map((note) => note.id);
-    const tree = new NotesTreeStore(path.join(this.userDataPath, 'notes-tree.json'));
-    const view = new NotesTreeViewStore(path.join(this.userDataPath, 'notes-tree-view.json'));
-    await tree.load(activeIds);
-    await view.load(activeIds);
-    await new NotesWorkspaceApplyCoordinator(this.userDataPath, legacy, tree, view).recover();
-    await legacy.flush();
-    await tree.flush();
-    await view.flush();
-
-    const temporaryDirectory = await fs.mkdtemp(path.join(this.userDataPath, '.notes-migrate-'));
+  private async createFreshDatabase(): Promise<void> {
+    const temporaryDirectory = await fs.mkdtemp(path.join(this.userDataPath, '.notes-init-'));
     const temporaryPath = path.join(temporaryDirectory, 'notes.sqlite3');
     let db: Database.Database | undefined;
     try {
@@ -510,18 +436,12 @@ export class SqliteNotesStore extends NotesStore {
       db.exec(Object.values(SCHEMA).join(';'));
       db.pragma(`application_id = ${APPLICATION_ID}`);
       db.pragma(`user_version = ${DATABASE_VERSION}`);
-      const writer = db;
-      writer.transaction(() => {
-        writer.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schemaVersion', String(DATABASE_VERSION));
-        writeReplacement(writer, { notes: legacy.exportSnapshot(), tombstones: legacy.exportTombstones() });
-        writeTree(writer, tree.exportSnapshot());
-      }).immediate();
+      db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schemaVersion', String(DATABASE_VERSION));
       configureReader(db);
       await readState(db);
       db.close();
       db = undefined;
-      // Windows requires a writable handle for fsync. Keep the flush before
-      // publication so a failed migration never replaces the active database.
+      // Windows requires a writable handle for fsync. Publish only a complete cache.
       const handle = await fs.open(temporaryPath, 'r+');
       try { await handle.sync(); } finally { await handle.close(); }
       await fs.rename(temporaryPath, this.databasePath);

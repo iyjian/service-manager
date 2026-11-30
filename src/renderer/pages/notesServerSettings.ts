@@ -4,7 +4,7 @@ import { requireElement } from '../utils/dom.js';
 import { toErrorMessage } from '../utils/error.js';
 let initialized = false;
 let hostOptions: import('../../shared/types').NotesServerHostOption[] = [];
-let serverEnabled = false;
+let serverConnectionLocked = false;
 let working = false;
 function updateHostSelection(): void {
   const section = requireElement<HTMLElement>('#notes-server-settings');
@@ -15,7 +15,7 @@ function updateHostSelection(): void {
   section.querySelector<HTMLElement>('[data-notes-host-detail]')!.textContent = manual
     ? selected === '__new__' ? 'This Host will also be added to Service Manager. Use a direct SSH connection.' : 'Saved direct connection. Select an existing Host to reuse its authentication.'
     : host ? `${host.username}@${host.sshHost}:${host.sshPort}${host.unavailableReason ? ` · ${host.unavailableReason}` : ' · Uses the saved Host authentication.'}` : 'Select a saved Host to reuse its SSH connection and authentication.';
-  section.querySelector<HTMLSelectElement>('[data-notes-host]')!.disabled = working || serverEnabled;
+  section.querySelector<HTMLSelectElement>('[data-notes-host]')!.disabled = working || serverConnectionLocked;
 }
 
 const serverError = (error: unknown): string => toErrorMessage(error).replace(/^Error invoking remote method '[^']+': (?:Error: )?/, '');
@@ -30,7 +30,7 @@ export async function refreshNotesServerSettings(): Promise<void> {
     section.querySelector<HTMLButtonElement>('[data-server-action="restart"]')!.disabled = working || !state.configured;
     return;
   }
-  hostOptions = hosts; serverEnabled = state.enabled;
+  hostOptions = hosts; serverConnectionLocked = state.setupComplete;
   const hostSelect = section.querySelector<HTMLSelectElement>('[data-notes-host]')!;
   hostSelect.replaceChildren(new Option('Select an existing Host…', ''));
   for (const host of hosts) {
@@ -50,7 +50,6 @@ export async function refreshNotesServerSettings(): Promise<void> {
     const saved = key === 'password' ? state.hasPassword : key === 'privateKey' ? state.hasPrivateKey : state.hasPassphrase;
     input.placeholder = saved ? 'Saved · leave blank to keep' : '';
   }
-  section.querySelector<HTMLElement>('[data-server-mode]')!.textContent = state.enabled ? 'Current storage: Notes Server' : 'Current storage: Local';
   const keySelect = section.querySelector<HTMLSelectElement>('[name="privateKeyId"]')!;
   keySelect.dataset.selected = state.privateKeyId ?? '';
   await refreshVaultKeys();
@@ -91,7 +90,7 @@ export function registerNotesServerSettings(): void {
     for (const key of ['password', 'privateKey', 'passphrase']) section.querySelector<HTMLInputElement>(`[name="${key}"]`)!.value = '';
   });
   section.querySelector('[data-server-import-key]')!.addEventListener('click', () => {
-    void window.notesServerApi.importPrivateKey().then(imported => { if (imported) status.textContent = 'Private key selected. Save Server to apply.'; }).catch(error => { status.textContent = serverError(error); });
+    void window.notesServerApi.importPrivateKey().then(imported => { if (imported) status.textContent = 'Private key selected. Save, Deploy & Connect to apply.'; }).catch(error => { status.textContent = serverError(error); });
   });
   section.querySelector('[name="authType"]')!.addEventListener('change', updateAuth);
   section.querySelector('[data-server-cancel]')!.addEventListener('click', () => { void window.notesServerApi.cancel(); });
@@ -108,7 +107,7 @@ export function registerNotesServerSettings(): void {
             privateKeyId: value('privateKeyId') || undefined, authType: value('authType') as 'password' | 'privateKey', password: value('password'), privateKey: value('privateKey'), passphrase: value('passphrase') };
           const selection = section.querySelector<HTMLSelectElement>('[data-notes-host]')!.value;
           if (!selection) throw new Error('Select an existing Host or choose Add New Host.');
-          if (!(action === 'setup' && (await window.notesServerApi.getSettings()).enabled)) {
+          if (!(action === 'setup' && (await window.notesServerApi.getSettings()).setupComplete)) {
             if (selection === '__new__' || selection === '__custom__') await window.notesServerApi.saveSettings({ ...input, createHost: selection === '__new__' });
             else await window.notesServerApi.saveFromHost(selection);
           }
@@ -118,7 +117,7 @@ export function registerNotesServerSettings(): void {
           if (action === 'setup') {
             status.textContent = 'Deploying and starting Notes Server… This can take several minutes.';
             await window.notesServerApi.action('deploy');
-            await window.notesServerApi.action('migrate');
+            await window.notesServerApi.action('connect');
             window.location.reload();
           }
         } else {

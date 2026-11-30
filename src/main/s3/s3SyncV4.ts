@@ -5,9 +5,6 @@ import {
   hkdfSync,
   randomBytes,
 } from 'node:crypto';
-import { normalizeRichTextContent } from '../../shared/noteRichText';
-import type { Note, NoteLanguage } from '../../shared/types';
-import { NOTE_LIMITS } from '../notes/notesStore';
 import {
   normalizeS3EndpointBucket,
   signS3Request,
@@ -22,72 +19,17 @@ const LAYOUT_VERSION = 4 as const;
 const LAYOUT_PREFIX = 'service-manager/v4';
 const MAX_MANIFEST_BYTES = 50 * 1024 * 1024;
 const MAX_MANIFEST_OBJECT_BYTES = 72 * 1024 * 1024;
-// A locally valid Note may contain 1,048,576 UTF-16 code units. JSON escaping
-// can expand each control or lone-surrogate code unit to six bytes, so the
-// encrypted object bounds must cover that legitimate worst case plus metadata.
-const MAX_NOTE_BYTES = 7 * 1024 * 1024;
-const MAX_NOTE_OBJECT_BYTES = 10 * 1024 * 1024;
-const NOTES_TREE_SCHEMA_VERSION = 1 as const;
-const MAX_NOTES_TREE_DEPTH = 32;
-const MAX_NOTES_TREE_BYTES = 8 * 1024 * 1024;
-const MAX_NOTES_TREE_OBJECT_BYTES = 12 * 1024 * 1024;
 const MAX_HEAD_OBJECT_BYTES = 16 * 1024;
 const MAX_ERROR_BYTES = 8 * 1024;
-const MAX_TOMBSTONES = 50_000;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MANIFEST_ENCRYPTION_INFO = Buffer.from('service-manager-s3-sync-v4-manifest', 'utf8');
-const NOTE_ENCRYPTION_INFO = Buffer.from('service-manager-s3-sync-v4-note', 'utf8');
-const NOTES_TREE_ENCRYPTION_INFO = Buffer.from('service-manager-s3-sync-v4-notes-tree', 'utf8');
 const ENCRYPTION_AAD_PREFIX = 'service-manager-s3-object-v4\0';
 const SYNC_ENCRYPTION_KEY_BYTES = 32;
-const NOTE_LANGUAGES = new Set<NoteLanguage>([
-  'markdown',
-  'richtext',
-  'bash',
-  'javascript',
-  'typescript',
-  'sql',
-  'json',
-  'yaml',
-  'text',
-]);
 
-export interface S3V4NoteReference {
-  id: string;
-  objectId: string;
-  sha256: string;
-  contentHash: string;
-  encryptionKeyId: string;
-}
-
-export interface S3V4NoteTombstone {
-  id: string;
-  deletedAt: string;
-}
-
-export interface S3V4NotesTreePayload {
-  schemaVersion: 1;
-  root: string[];
-  order: Record<string, number>;
-  parent: Record<string, string | null>;
-}
-
-export interface S3V4NotesTreeReference {
-  objectId: string;
-  sha256: string;
-  contentHash: string;
-  encryptionKeyId: string;
-}
-
+/** Decrypted runtime manifests contain settings only. */
 export interface S3V4ManifestData {
   schemaVersion: 4;
   hosts: Record<string, unknown>;
-  notes: {
-    schemaVersion: 4;
-    items: S3V4NoteReference[];
-    tombstones: S3V4NoteTombstone[];
-    tree: S3V4NotesTreeReference;
-  };
   proxy: Record<string, unknown>;
 }
 
@@ -104,27 +46,7 @@ export interface ServiceManagerSyncManifestV4 {
   data: S3V4ManifestData;
 }
 
-export interface ServiceManagerNoteObjectV4 {
-  schemaVersion: 4;
-  syncVersion: 4;
-  layoutVersion: 4;
-  app: 'service-manager';
-  objectType: 'note';
-  objectId: string;
-  note: Note;
-}
-
-export interface ServiceManagerNotesTreeObjectV4 {
-  schemaVersion: 4;
-  syncVersion: 4;
-  layoutVersion: 4;
-  app: 'service-manager';
-  objectType: 'notes-tree';
-  objectId: string;
-  tree: S3V4NotesTreePayload;
-}
-
-export type S3V4ObjectType = 'manifest' | 'note' | 'notes-tree';
+export type S3V4ObjectType = 'manifest';
 
 export interface EncryptedS3ObjectV4 {
   schemaVersion: 4;
@@ -197,26 +119,6 @@ export type S3V4ManifestReadResult =
     encryptionKeyId: string;
   };
 
-export type S3V4NoteReadResult =
-  | { status: 'missing' }
-  | {
-    status: 'found';
-    object: ServiceManagerNoteObjectV4;
-    encrypted: EncryptedS3ObjectV4;
-    reference: S3V4NoteReference;
-    encryptionKeyId: string;
-  };
-
-export type S3V4NotesTreeReadResult =
-  | { status: 'missing' }
-  | {
-    status: 'found';
-    object: ServiceManagerNotesTreeObjectV4;
-    encrypted: EncryptedS3ObjectV4;
-    reference: S3V4NotesTreeReference;
-    encryptionKeyId: string;
-  };
-
 export type S3V4ConditionalWriteResult =
   | { status: 'written'; etag?: string }
   | { status: 'conflict' };
@@ -225,24 +127,6 @@ export type S3V4ManifestWriteResult =
   | {
     status: 'written';
     manifestSha256: string;
-    byteLength: number;
-    etag?: string;
-  }
-  | { status: 'conflict' };
-
-export type S3V4NoteWriteResult =
-  | {
-    status: 'written';
-    reference: S3V4NoteReference;
-    byteLength: number;
-    etag?: string;
-  }
-  | { status: 'conflict' };
-
-export type S3V4NotesTreeWriteResult =
-  | {
-    status: 'written';
-    reference: S3V4NotesTreeReference;
     byteLength: number;
     etag?: string;
   }
@@ -276,18 +160,6 @@ function normalizedIdentifier(value: unknown, label: string, maximumLength = 256
   return value;
 }
 
-function stableNoteId(value: unknown, label: string): string {
-  if (
-    typeof value !== 'string'
-    || !value.trim()
-    || value.length > NOTE_LIMITS.idCharacters
-    || /[\u0000-\u001f\u007f]/.test(value)
-  ) {
-    throw new Error(`${label} is invalid.`);
-  }
-  return value.trim();
-}
-
 function sha256Hex(value: string | Buffer): string {
   return createHash('sha256').update(value).digest('hex');
 }
@@ -312,239 +184,13 @@ function cloneJsonRecord(value: unknown, label: string): Record<string, unknown>
   }
 }
 
-function parseNote(value: unknown): Note {
-  if (!isRecord(value)) throw new Error('The S3 Note is invalid.');
-  const id = stableNoteId(value.id, 'The S3 Note ID');
-  if (typeof value.name !== 'string' || !value.name.trim() || value.name.length > NOTE_LIMITS.nameCharacters) {
-    throw new Error('The S3 Note name is invalid.');
-  }
-  if (typeof value.content !== 'string' || value.content.length > NOTE_LIMITS.contentCharacters) {
-    throw new Error('The S3 Note content is invalid.');
-  }
-  if (typeof value.language !== 'string' || !NOTE_LANGUAGES.has(value.language as NoteLanguage)) {
-    throw new Error('The S3 Note language is invalid.');
-  }
-  if (!Array.isArray(value.tags) || value.tags.length > NOTE_LIMITS.tags) {
-    throw new Error('The S3 Note tags are invalid.');
-  }
-  const tagKeys = new Set<string>();
-  const tags = value.tags.map((candidate) => {
-    if (typeof candidate !== 'string' || !candidate.trim() || candidate.length > NOTE_LIMITS.tagCharacters) {
-      throw new Error('The S3 Note tags are invalid.');
-    }
-    const tag = candidate.trim();
-    const key = tag.toLocaleLowerCase();
-    if (tagKeys.has(key)) throw new Error('The S3 Note tags are invalid.');
-    tagKeys.add(key);
-    return tag;
-  });
-  let content = value.content;
-  if (value.language === 'richtext') {
-    try {
-      content = normalizeRichTextContent(content);
-    } catch {
-      throw new Error('The S3 Note rich text content is invalid.');
-    }
-  }
-  return {
-    id,
-    name: value.name.trim(),
-    content,
-    language: value.language as NoteLanguage,
-    tags,
-    createdAt: isoTimestamp(value.createdAt, 'The S3 Note created timestamp'),
-    updatedAt: isoTimestamp(value.updatedAt, 'The S3 Note updated timestamp'),
-  };
-}
-
-function parseNoteReference(value: unknown): S3V4NoteReference {
-  if (!isRecord(value)) throw new Error('The S3 Note reference is invalid.');
-  return {
-    id: stableNoteId(value.id, 'The S3 Note reference ID'),
-    objectId: normalizedIdentifier(value.objectId, 'Note object identity', 128),
-    sha256: digest(value.sha256, 'The S3 Note object digest'),
-    contentHash: digest(value.contentHash, 'The S3 Note content digest'),
-    encryptionKeyId: digest(value.encryptionKeyId, 'The Sync Encryption Key identity'),
-  };
-}
-
-function parseTombstone(value: unknown): S3V4NoteTombstone {
-  if (!isRecord(value)) throw new Error('The S3 Note tombstone is invalid.');
-  return {
-    id: stableNoteId(value.id, 'The S3 Note tombstone ID'),
-    deletedAt: isoTimestamp(value.deletedAt, 'The S3 Note tombstone timestamp'),
-  };
-}
-
-function treeNoteId(value: unknown, label: string): string {
-  const parsed = stableNoteId(value, label);
-  if (parsed !== value) throw new Error(`${label} is invalid.`);
-  return parsed;
-}
-
-function compareText(left: string, right: string): number {
-  return left < right ? -1 : left > right ? 1 : 0;
-}
-
-export function parseS3V4NotesTreePayload(value: unknown): S3V4NotesTreePayload {
-  if (!isRecord(value) || value.schemaVersion !== NOTES_TREE_SCHEMA_VERSION) {
-    throw new Error('The S3 Notes tree is invalid.');
-  }
-  try {
-    measureBoundedJsonBytes(value, MAX_NOTES_TREE_BYTES, 'The S3 Notes tree is too large to sync.');
-  } catch (error) {
-    if (error instanceof Error && /too large to sync/.test(error.message)) throw error;
-    throw new Error('The S3 Notes tree is invalid.');
-  }
-  if (
-    !Array.isArray(value.root)
-    || value.root.length > NOTE_LIMITS.notes
-    || !isRecord(value.order)
-    || !isRecord(value.parent)
-  ) {
-    throw new Error('The S3 Notes tree is invalid.');
-  }
-
-  const orderEntries = Object.entries(value.order);
-  const parentEntries = Object.entries(value.parent);
-  if (orderEntries.length > NOTE_LIMITS.notes || parentEntries.length !== orderEntries.length) {
-    throw new Error('The S3 Notes tree is invalid.');
-  }
-
-  const order = new Map<string, number>();
-  for (const [rawNoteId, rawOrder] of orderEntries) {
-    const noteId = treeNoteId(rawNoteId, 'The S3 Notes tree Note ID');
-    if (!Number.isSafeInteger(rawOrder) || (rawOrder as number) < 0) {
-      throw new Error('The S3 Notes tree order is invalid.');
-    }
-    order.set(noteId, rawOrder as number);
-  }
-
-  const parent = new Map<string, string | null>();
-  for (const [rawNoteId, rawParentId] of parentEntries) {
-    const noteId = treeNoteId(rawNoteId, 'The S3 Notes tree Note ID');
-    if (!order.has(noteId)) throw new Error('The S3 Notes tree key sets do not match.');
-    const parentId = rawParentId === null
-      ? null
-      : treeNoteId(rawParentId, 'The S3 Notes tree parent Note ID');
-    if (parentId === noteId || (parentId !== null && !order.has(parentId))) {
-      throw new Error('The S3 Notes tree parent is invalid.');
-    }
-    parent.set(noteId, parentId);
-  }
-  if (parent.size !== order.size) throw new Error('The S3 Notes tree key sets do not match.');
-
-  const roots: string[] = [];
-  const rootSet = new Set<string>();
-  for (const candidate of value.root) {
-    const noteId = treeNoteId(candidate, 'The S3 Notes tree root Note ID');
-    if (rootSet.has(noteId)) throw new Error('The S3 Notes tree roots contain a duplicate.');
-    if (!order.has(noteId) || parent.get(noteId) !== null) {
-      throw new Error('The S3 Notes tree roots are invalid.');
-    }
-    rootSet.add(noteId);
-    roots.push(noteId);
-  }
-  const expectedRoots = [...parent.entries()]
-    .filter(([, parentId]) => parentId === null)
-    .map(([noteId]) => noteId)
-    .sort((left, right) => (order.get(left) as number) - (order.get(right) as number) || compareText(left, right));
-  if (expectedRoots.length !== roots.length || expectedRoots.some((noteId, index) => roots[index] !== noteId)) {
-    throw new Error('The S3 Notes tree roots are invalid.');
-  }
-
-  const siblingOrders = new Map<string | null, Set<number>>();
-  for (const [noteId, parentId] of parent) {
-    const orders = siblingOrders.get(parentId) ?? new Set<number>();
-    const noteOrder = order.get(noteId) as number;
-    if (orders.has(noteOrder)) throw new Error('The S3 Notes tree sibling order is invalid.');
-    orders.add(noteOrder);
-    siblingOrders.set(parentId, orders);
-  }
-
-  const depths = new Map<string, number>();
-  for (const startId of order.keys()) {
-    if (depths.has(startId)) continue;
-    const path: string[] = [];
-    const positions = new Set<string>();
-    let currentId: string | null = startId;
-    while (currentId !== null && !depths.has(currentId)) {
-      if (positions.has(currentId)) throw new Error('The S3 Notes tree contains a cycle.');
-      positions.add(currentId);
-      path.push(currentId);
-      currentId = parent.get(currentId) as string | null;
-    }
-    let depth = currentId === null ? -1 : (depths.get(currentId) as number);
-    for (let index = path.length - 1; index >= 0; index -= 1) {
-      depth += 1;
-      if (depth > MAX_NOTES_TREE_DEPTH) {
-        throw new Error(`The S3 Notes tree exceeds the maximum depth of ${MAX_NOTES_TREE_DEPTH}.`);
-      }
-      depths.set(path[index], depth);
-    }
-  }
-
-  const sortedIds = [...order.keys()].sort(compareText);
-  const parsed: S3V4NotesTreePayload = {
-    schemaVersion: NOTES_TREE_SCHEMA_VERSION,
-    root: [...roots],
-    order: Object.fromEntries(sortedIds.map((noteId) => [noteId, order.get(noteId) as number])),
-    parent: Object.fromEntries(sortedIds.map((noteId) => [noteId, parent.get(noteId) as string | null])),
-  };
-  measureBoundedJsonBytes(parsed, MAX_NOTES_TREE_BYTES, 'The S3 Notes tree is too large to sync.');
-  return parsed;
-}
-
-export function parseS3V4NotesTreeReference(value: unknown): S3V4NotesTreeReference {
-  if (!isRecord(value)) throw new Error('The S3 Notes tree reference is invalid.');
-  return {
-    objectId: normalizedIdentifier(value.objectId, 'Notes tree object identity', 128),
-    sha256: digest(value.sha256, 'The S3 Notes tree object digest'),
-    contentHash: digest(value.contentHash, 'The S3 Notes tree content digest'),
-    encryptionKeyId: digest(value.encryptionKeyId, 'The Sync Encryption Key identity'),
-  };
-}
-
 export function parseS3V4ManifestData(value: unknown): S3V4ManifestData {
-  if (!isRecord(value) || value.schemaVersion !== SCHEMA_VERSION || !isRecord(value.notes)) {
+  if (!isRecord(value) || value.schemaVersion !== SCHEMA_VERSION) {
     throw new Error('The S3 manifest data is invalid.');
-  }
-  if (!Array.isArray(value.notes.items) || value.notes.items.length > NOTE_LIMITS.notes) {
-    throw new Error('The S3 manifest Notes are invalid.');
-  }
-  if (!Array.isArray(value.notes.tombstones) || value.notes.tombstones.length > MAX_TOMBSTONES) {
-    throw new Error('The S3 manifest Note tombstones are invalid.');
-  }
-  if (value.notes.schemaVersion !== SCHEMA_VERSION) {
-    throw new Error('The S3 manifest Notes are invalid.');
-  }
-  const items = value.notes.items.map(parseNoteReference);
-  const tombstones = value.notes.tombstones.map(parseTombstone);
-  const tree = parseS3V4NotesTreeReference(value.notes.tree);
-  const noteIds = new Set<string>();
-  const objectIds = new Set<string>();
-  for (const item of items) {
-    if (noteIds.has(item.id) || objectIds.has(item.objectId)) {
-      throw new Error('The S3 manifest Notes contain duplicate identities.');
-    }
-    noteIds.add(item.id);
-    objectIds.add(item.objectId);
-  }
-  for (const tombstone of tombstones) {
-    if (noteIds.has(tombstone.id)) {
-      throw new Error('The S3 manifest contains an active and deleted copy of one Note.');
-    }
-    noteIds.add(tombstone.id);
   }
   const parsed: S3V4ManifestData = {
     schemaVersion: SCHEMA_VERSION,
     hosts: cloneJsonRecord(value.hosts, 'The S3 manifest Hosts data'),
-    notes: {
-      schemaVersion: SCHEMA_VERSION,
-      items,
-      tombstones,
-      tree,
-    },
     proxy: cloneJsonRecord(value.proxy, 'The S3 manifest Proxy data'),
   };
   measureBoundedJsonBytes(parsed, MAX_MANIFEST_BYTES);
@@ -609,94 +255,6 @@ export function parseServiceManagerSyncManifestV4(value: unknown): ServiceManage
   return parsed;
 }
 
-export function createServiceManagerNoteObjectV4(
-  note: Note,
-  objectId: string,
-): ServiceManagerNoteObjectV4 {
-  return parseServiceManagerNoteObjectV4({
-    schemaVersion: SCHEMA_VERSION,
-    syncVersion: SYNC_VERSION,
-    layoutVersion: LAYOUT_VERSION,
-    app: 'service-manager',
-    objectType: 'note',
-    objectId,
-    note,
-  });
-}
-
-export function parseServiceManagerNoteObjectV4(value: unknown): ServiceManagerNoteObjectV4 {
-  if (
-    !isRecord(value)
-    || value.schemaVersion !== SCHEMA_VERSION
-    || value.syncVersion !== SYNC_VERSION
-    || value.layoutVersion !== LAYOUT_VERSION
-    || value.app !== 'service-manager'
-    || value.objectType !== 'note'
-  ) {
-    throw new Error('The S3 Note object is invalid.');
-  }
-  const parsed: ServiceManagerNoteObjectV4 = {
-    schemaVersion: SCHEMA_VERSION,
-    syncVersion: SYNC_VERSION,
-    layoutVersion: LAYOUT_VERSION,
-    app: 'service-manager',
-    objectType: 'note',
-    objectId: normalizedIdentifier(value.objectId, 'Note object identity', 128),
-    note: parseNote(value.note),
-  };
-  measureBoundedJsonBytes(parsed, MAX_NOTE_BYTES, 'The S3 Note is too large to sync.');
-  return parsed;
-}
-
-export function createServiceManagerNotesTreeObjectV4(
-  tree: S3V4NotesTreePayload,
-  objectId: string,
-): ServiceManagerNotesTreeObjectV4 {
-  return parseServiceManagerNotesTreeObjectV4({
-    schemaVersion: SCHEMA_VERSION,
-    syncVersion: SYNC_VERSION,
-    layoutVersion: LAYOUT_VERSION,
-    app: 'service-manager',
-    objectType: 'notes-tree',
-    objectId,
-    tree,
-  });
-}
-
-export function parseServiceManagerNotesTreeObjectV4(value: unknown): ServiceManagerNotesTreeObjectV4 {
-  if (
-    !isRecord(value)
-    || value.schemaVersion !== SCHEMA_VERSION
-    || value.syncVersion !== SYNC_VERSION
-    || value.layoutVersion !== LAYOUT_VERSION
-    || value.app !== 'service-manager'
-    || value.objectType !== 'notes-tree'
-  ) {
-    throw new Error('The S3 Notes tree object is invalid.');
-  }
-  const parsed: ServiceManagerNotesTreeObjectV4 = {
-    schemaVersion: SCHEMA_VERSION,
-    syncVersion: SYNC_VERSION,
-    layoutVersion: LAYOUT_VERSION,
-    app: 'service-manager',
-    objectType: 'notes-tree',
-    objectId: normalizedIdentifier(value.objectId, 'Notes tree object identity', 128),
-    tree: parseS3V4NotesTreePayload(value.tree),
-  };
-  measureBoundedJsonBytes(parsed, MAX_NOTES_TREE_BYTES, 'The S3 Notes tree is too large to sync.');
-  return parsed;
-}
-
-export function createS3V4ObjectId(
-  createBytes: (size: number) => Buffer = randomBytes,
-): string {
-  const bytes = createBytes(24);
-  if (!Buffer.isBuffer(bytes) || bytes.byteLength !== 24) {
-    throw new Error('Secure S3 object identity randomness is unavailable.');
-  }
-  return bytes.toString('base64url');
-}
-
 /** Generates a portable random key while still allowing user-defined passphrases. */
 export function createS3SyncEncryptionKey(
   createBytes: (size: number) => Buffer = randomBytes,
@@ -739,54 +297,12 @@ export function hashS3V4Object(value: string | Buffer): string {
   return sha256Hex(value);
 }
 
-export function hashS3V4NoteContent(value: Note | ServiceManagerNoteObjectV4): string {
-  const note = isRecord(value) && value.objectType === 'note'
-    ? parseServiceManagerNoteObjectV4(value).note
-    : parseNote(value);
-  return sha256Hex(JSON.stringify(note));
-}
-
-export function hashS3V4NotesTreeContent(
-  value: S3V4NotesTreePayload | ServiceManagerNotesTreeObjectV4,
-): string {
-  const tree = isRecord(value) && value.objectType === 'notes-tree'
-    ? parseServiceManagerNotesTreeObjectV4(value).tree
-    : parseS3V4NotesTreePayload(value);
-  return sha256Hex(JSON.stringify(tree));
-}
-
-function encryptionInfo(objectType: S3V4ObjectType): Buffer {
-  if (objectType === 'manifest') return MANIFEST_ENCRYPTION_INFO;
-  if (objectType === 'note') return NOTE_ENCRYPTION_INFO;
-  return NOTES_TREE_ENCRYPTION_INFO;
-}
-
-function objectPlaintextLimit(objectType: S3V4ObjectType): number {
-  if (objectType === 'manifest') return MAX_MANIFEST_BYTES;
-  if (objectType === 'note') return MAX_NOTE_BYTES;
-  return MAX_NOTES_TREE_BYTES;
-}
-
-function objectCiphertextLimit(objectType: S3V4ObjectType): number {
-  return objectPlaintextLimit(objectType);
-}
-
-function objectResponseLimit(objectType: S3V4ObjectType): number {
-  if (objectType === 'manifest') return MAX_MANIFEST_OBJECT_BYTES;
-  if (objectType === 'note') return MAX_NOTE_OBJECT_BYTES;
-  return MAX_NOTES_TREE_OBJECT_BYTES;
-}
-
-function deriveObjectKey(
-  keyMaterial: Buffer,
-  salt: Buffer,
-  objectType: S3V4ObjectType,
-): Buffer {
+function deriveManifestKey(keyMaterial: Buffer, salt: Buffer): Buffer {
   return Buffer.from(hkdfSync(
     'sha256',
     keyMaterial,
     salt,
-    encryptionInfo(objectType),
+    MANIFEST_ENCRYPTION_INFO,
     32,
   ));
 }
@@ -832,14 +348,13 @@ export function parseEncryptedS3ObjectV4(value: unknown): EncryptedS3ObjectV4 {
     || value.schemaVersion !== SCHEMA_VERSION
     || value.syncVersion !== SYNC_VERSION
     || value.layoutVersion !== LAYOUT_VERSION
-    || (value.objectType !== 'manifest' && value.objectType !== 'note' && value.objectType !== 'notes-tree')
+    || value.objectType !== 'manifest'
     || !isRecord(value.encryption)
     || value.encryption.algorithm !== 'AES-256-GCM'
     || value.encryption.kdf !== 'HKDF-SHA256'
   ) {
     throw new Error('The encrypted S3 object is invalid.');
   }
-  const objectType = value.objectType;
   const keySource = value.encryption.keySource;
   const keyId = value.encryption.keyId;
   if (
@@ -849,12 +364,11 @@ export function parseEncryptedS3ObjectV4(value: unknown): EncryptedS3ObjectV4 {
   ) {
     throw new Error('The encrypted S3 object is invalid.');
   }
-  const maximumBytes = objectCiphertextLimit(objectType);
   try {
     strictBase64(value.encryption.salt, 16, 16);
     strictBase64(value.encryption.iv, 12, 12);
     strictBase64(value.encryption.authTag, 16, 16);
-    const ciphertext = strictBase64(value.ciphertext, maximumBytes);
+    const ciphertext = strictBase64(value.ciphertext, MAX_MANIFEST_BYTES);
     if (ciphertext.byteLength === 0) throw new Error('empty ciphertext');
   } catch {
     throw new Error('The encrypted S3 object is invalid.');
@@ -863,8 +377,8 @@ export function parseEncryptedS3ObjectV4(value: unknown): EncryptedS3ObjectV4 {
     schemaVersion: SCHEMA_VERSION,
     syncVersion: SYNC_VERSION,
     layoutVersion: LAYOUT_VERSION,
-    objectType,
-    objectId: normalizedIdentifier(value.objectId, `${objectType} object identity`, objectType === 'manifest' ? 256 : 128),
+    objectType: 'manifest',
+    objectId: normalizedIdentifier(value.objectId, 'manifest object identity', 256),
     encryption: {
       algorithm: 'AES-256-GCM',
       kdf: 'HKDF-SHA256',
@@ -878,75 +392,36 @@ export function parseEncryptedS3ObjectV4(value: unknown): EncryptedS3ObjectV4 {
   };
 }
 
-function encryptS3ObjectV4(
-  value: ServiceManagerSyncManifestV4 | ServiceManagerNoteObjectV4 | ServiceManagerNotesTreeObjectV4,
-  syncEncryptionKey: string,
-  createBytes: (size: number) => Buffer,
-): EncryptedS3ObjectV4 {
-  const normalizedKey = normalizeS3SyncEncryptionKey(syncEncryptionKey);
-  const parsed = parsePlainS3ObjectV4(value);
-  return encryptParsedS3ObjectV4(
-    parsed,
-    syncEncryptionKeyMaterial(normalizedKey),
-    createBytes,
-    getS3SyncEncryptionKeyId(normalizedKey),
-  );
-}
-
-type PlainS3ObjectV4 =
-  | ServiceManagerSyncManifestV4
-  | ServiceManagerNoteObjectV4
-  | ServiceManagerNotesTreeObjectV4;
-
-function parsePlainS3ObjectV4(value: PlainS3ObjectV4): PlainS3ObjectV4 {
-  const objectType: S3V4ObjectType = 'objectType' in value
-    ? value.objectType
-    : 'manifest';
-  return objectType === 'manifest'
-    ? parseServiceManagerSyncManifestV4(value)
-    : objectType === 'note'
-      ? parseServiceManagerNoteObjectV4(value)
-      : parseServiceManagerNotesTreeObjectV4(value);
-}
-
-function serializePlainS3ObjectV4(
-  value: PlainS3ObjectV4,
-  objectType: S3V4ObjectType,
-): Buffer {
+function serializeManifestPlaintext(value: ServiceManagerSyncManifestV4): Buffer {
   const plaintext = Buffer.from(JSON.stringify(value), 'utf8');
-  if (plaintext.byteLength > objectPlaintextLimit(objectType)) {
-    throw new Error(`The S3 ${objectType} is too large to sync.`);
+  if (plaintext.byteLength > MAX_MANIFEST_BYTES) {
+    throw new Error('The S3 manifest is too large to sync.');
   }
   return plaintext;
 }
 
-function encryptParsedS3ObjectV4(
-  value: ServiceManagerSyncManifestV4 | ServiceManagerNoteObjectV4 | ServiceManagerNotesTreeObjectV4,
+function encryptParsedS3ManifestV4(
+  value: ServiceManagerSyncManifestV4,
   keyMaterial: Buffer,
   createBytes: (size: number) => Buffer,
   keyId: string,
   serializedPlaintext?: Buffer,
 ): EncryptedS3ObjectV4 {
-  const objectType: S3V4ObjectType = 'objectType' in value
-    ? value.objectType
-    : 'manifest';
-  const objectId = objectType === 'manifest'
-    ? (value as ServiceManagerSyncManifestV4).revision
-    : (value as ServiceManagerNoteObjectV4 | ServiceManagerNotesTreeObjectV4).objectId;
-  const plaintext = serializedPlaintext ?? serializePlainS3ObjectV4(value, objectType);
+  const objectId = value.revision;
+  const plaintext = serializedPlaintext ?? serializeManifestPlaintext(value);
   const salt = createBytes(16);
   const iv = createBytes(12);
   if (!Buffer.isBuffer(salt) || salt.byteLength !== 16 || !Buffer.isBuffer(iv) || iv.byteLength !== 12) {
     throw new Error('Secure S3 object randomness is unavailable.');
   }
-  const cipher = createCipheriv('aes-256-gcm', deriveObjectKey(keyMaterial, salt, objectType), iv);
-  cipher.setAAD(Buffer.from(`${ENCRYPTION_AAD_PREFIX}${objectType}\0${objectId}`, 'utf8'));
+  const cipher = createCipheriv('aes-256-gcm', deriveManifestKey(keyMaterial, salt), iv);
+  cipher.setAAD(Buffer.from(`${ENCRYPTION_AAD_PREFIX}manifest\0${objectId}`, 'utf8'));
   const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final()]);
   return {
     schemaVersion: SCHEMA_VERSION,
     syncVersion: SYNC_VERSION,
     layoutVersion: LAYOUT_VERSION,
-    objectType,
+    objectType: 'manifest',
     objectId,
     encryption: {
       algorithm: 'AES-256-GCM',
@@ -961,61 +436,27 @@ function encryptParsedS3ObjectV4(
   };
 }
 
-function decryptS3ObjectV4(
-  value: unknown,
-  encryptionKey: string,
-  expectedType: S3V4ObjectType,
-): ServiceManagerSyncManifestV4 | ServiceManagerNoteObjectV4 | ServiceManagerNotesTreeObjectV4 {
-  try {
-    if (!encryptionKey) throw new Error('missing key');
-    const envelope = parseEncryptedS3ObjectV4(value);
-    const keyMaterial = syncEncryptionKeyMaterial(encryptionKey);
-    if (envelope.encryption.keyId !== sha256Hex(keyMaterial)) {
-      throw new Error('key identity mismatch');
-    }
-    return decryptParsedS3ObjectV4(envelope, keyMaterial, expectedType);
-  } catch {
-    throw new Error(`The encrypted S3 ${expectedType} could not be decrypted.`);
-  }
-}
-
-function decryptParsedS3ObjectV4(
+function decryptParsedS3ManifestV4(
   envelope: EncryptedS3ObjectV4,
   keyMaterial: Buffer,
-  expectedType: S3V4ObjectType,
-): ServiceManagerSyncManifestV4 | ServiceManagerNoteObjectV4 | ServiceManagerNotesTreeObjectV4 {
+): ServiceManagerSyncManifestV4 {
   try {
-    if (envelope.objectType !== expectedType) throw new Error('object type mismatch');
-    const maximumBytes = objectCiphertextLimit(expectedType);
+    if (envelope.objectType !== 'manifest') throw new Error('object type mismatch');
     const salt = strictBase64(envelope.encryption.salt, 16, 16);
     const iv = strictBase64(envelope.encryption.iv, 12, 12);
     const authTag = strictBase64(envelope.encryption.authTag, 16, 16);
-    const ciphertext = strictBase64(envelope.ciphertext, maximumBytes);
-    const decipher = createDecipheriv(
-      'aes-256-gcm',
-      deriveObjectKey(keyMaterial, salt, expectedType),
-      iv,
-    );
-    decipher.setAAD(Buffer.from(`${ENCRYPTION_AAD_PREFIX}${expectedType}\0${envelope.objectId}`, 'utf8'));
+    const ciphertext = strictBase64(envelope.ciphertext, MAX_MANIFEST_BYTES);
+    const decipher = createDecipheriv('aes-256-gcm', deriveManifestKey(keyMaterial, salt), iv);
+    decipher.setAAD(Buffer.from(`${ENCRYPTION_AAD_PREFIX}manifest\0${envelope.objectId}`, 'utf8'));
     decipher.setAuthTag(authTag);
     const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-    if (plaintext.byteLength > objectPlaintextLimit(expectedType)) throw new Error('oversized plaintext');
+    if (plaintext.byteLength > MAX_MANIFEST_BYTES) throw new Error('oversized plaintext');
     const raw = JSON.parse(plaintext.toString('utf8')) as unknown;
-    if (expectedType === 'manifest') {
-      const manifest = parseServiceManagerSyncManifestV4(raw);
-      if (manifest.revision !== envelope.objectId) throw new Error('object identity mismatch');
-      return manifest;
-    }
-    if (expectedType === 'note') {
-      const noteObject = parseServiceManagerNoteObjectV4(raw);
-      if (noteObject.objectId !== envelope.objectId) throw new Error('object identity mismatch');
-      return noteObject;
-    }
-    const treeObject = parseServiceManagerNotesTreeObjectV4(raw);
-    if (treeObject.objectId !== envelope.objectId) throw new Error('object identity mismatch');
-    return treeObject;
+    const manifest = parseServiceManagerSyncManifestV4(raw);
+    if (manifest.revision !== envelope.objectId) throw new Error('object identity mismatch');
+    return manifest;
   } catch {
-    throw new Error(`The encrypted S3 ${expectedType} could not be decrypted.`);
+    throw new Error('The encrypted S3 manifest could not be decrypted.');
   }
 }
 
@@ -1024,44 +465,31 @@ export function encryptS3ManifestV4(
   syncEncryptionKey: string,
   createBytes: (size: number) => Buffer = randomBytes,
 ): EncryptedS3ObjectV4 {
-  return encryptS3ObjectV4(value, syncEncryptionKey, createBytes);
+  const normalizedKey = normalizeS3SyncEncryptionKey(syncEncryptionKey);
+  const parsed = parseServiceManagerSyncManifestV4(value);
+  return encryptParsedS3ManifestV4(
+    parsed,
+    syncEncryptionKeyMaterial(normalizedKey),
+    createBytes,
+    getS3SyncEncryptionKeyId(normalizedKey),
+  );
 }
 
 export function decryptS3ManifestV4(
   value: unknown,
   encryptionKey: string,
 ): ServiceManagerSyncManifestV4 {
-  return decryptS3ObjectV4(value, encryptionKey, 'manifest') as ServiceManagerSyncManifestV4;
-}
-
-export function encryptS3NoteV4(
-  value: ServiceManagerNoteObjectV4,
-  syncEncryptionKey: string,
-  createBytes: (size: number) => Buffer = randomBytes,
-): EncryptedS3ObjectV4 {
-  return encryptS3ObjectV4(value, syncEncryptionKey, createBytes);
-}
-
-export function decryptS3NoteV4(
-  value: unknown,
-  encryptionKey: string,
-): ServiceManagerNoteObjectV4 {
-  return decryptS3ObjectV4(value, encryptionKey, 'note') as ServiceManagerNoteObjectV4;
-}
-
-export function encryptS3NotesTreeV4(
-  value: ServiceManagerNotesTreeObjectV4,
-  syncEncryptionKey: string,
-  createBytes: (size: number) => Buffer = randomBytes,
-): EncryptedS3ObjectV4 {
-  return encryptS3ObjectV4(value, syncEncryptionKey, createBytes);
-}
-
-export function decryptS3NotesTreeV4(
-  value: unknown,
-  encryptionKey: string,
-): ServiceManagerNotesTreeObjectV4 {
-  return decryptS3ObjectV4(value, encryptionKey, 'notes-tree') as ServiceManagerNotesTreeObjectV4;
+  try {
+    if (!encryptionKey) throw new Error('missing key');
+    const envelope = parseEncryptedS3ObjectV4(value);
+    const keyMaterial = syncEncryptionKeyMaterial(encryptionKey);
+    if (envelope.encryption.keyId !== sha256Hex(keyMaterial)) {
+      throw new Error('key identity mismatch');
+    }
+    return decryptParsedS3ManifestV4(envelope, keyMaterial);
+  } catch {
+    throw new Error('The encrypted S3 manifest could not be decrypted.');
+  }
 }
 
 export function serializeEncryptedS3ObjectV4(value: EncryptedS3ObjectV4): string {
@@ -1081,26 +509,6 @@ export function buildS3V4ManifestObjectUrl(
   const normalized = normalizeS3EndpointBucket(endpoint, bucket);
   const id = normalizedIdentifier(revision, 'manifest revision', 256);
   return `${normalized.endpoint}/${normalized.bucket}/${LAYOUT_PREFIX}/manifests/${id}.json`;
-}
-
-export function buildS3V4NoteObjectUrl(
-  endpoint: unknown,
-  bucket: unknown,
-  objectId: unknown,
-): string {
-  const normalized = normalizeS3EndpointBucket(endpoint, bucket);
-  const id = normalizedIdentifier(objectId, 'Note object identity', 128);
-  return `${normalized.endpoint}/${normalized.bucket}/${LAYOUT_PREFIX}/notes/${id}.json`;
-}
-
-export function buildS3V4NotesTreeObjectUrl(
-  endpoint: unknown,
-  bucket: unknown,
-  objectId: unknown,
-): string {
-  const normalized = normalizeS3EndpointBucket(endpoint, bucket);
-  const id = normalizedIdentifier(objectId, 'Notes tree object identity', 128);
-  return `${normalized.endpoint}/${normalized.bucket}/${LAYOUT_PREFIX}/notes-trees/${id}.json`;
 }
 
 export function createS3SyncHeadV4(
@@ -1352,7 +760,13 @@ export class S3V4ObjectStore {
   }
 
   public async getHead(): Promise<S3V4HeadReadResult> {
-    const result = await this.request('GET', buildS3V4HeadObjectUrl(this.endpoint, this.bucket), undefined, {}, MAX_HEAD_OBJECT_BYTES);
+    const result = await this.request(
+      'GET',
+      buildS3V4HeadObjectUrl(this.endpoint, this.bucket),
+      undefined,
+      {},
+      MAX_HEAD_OBJECT_BYTES,
+    );
     if (result.status === 404) return { status: 'missing' };
     this.requireSuccess(result);
     return {
@@ -1372,7 +786,7 @@ export class S3V4ObjectStore {
       buildS3V4ManifestObjectUrl(this.endpoint, this.bucket, id),
       undefined,
       {},
-      objectResponseLimit('manifest'),
+      MAX_MANIFEST_OBJECT_BYTES,
     );
     if (result.status === 404) return { status: 'missing' };
     this.requireSuccess(result);
@@ -1396,8 +810,8 @@ export class S3V4ObjectStore {
 
   public async putManifest(manifestValue: ServiceManagerSyncManifestV4): Promise<S3V4ManifestWriteResult> {
     const manifest = parseServiceManagerSyncManifestV4(manifestValue);
-    const plaintext = serializePlainS3ObjectV4(manifest, 'manifest');
-    const encrypted = encryptParsedS3ObjectV4(
+    const plaintext = serializeManifestPlaintext(manifest);
+    const encrypted = encryptParsedS3ManifestV4(
       manifest,
       this.syncEncryptionKeyMaterial,
       this.createRandomBytes,
@@ -1423,147 +837,6 @@ export class S3V4ObjectStore {
       status: 'written',
       manifestSha256,
       byteLength,
-      ...(etag ? { etag } : {}),
-    };
-  }
-
-  public async getNote(referenceValue: S3V4NoteReference): Promise<S3V4NoteReadResult> {
-    const reference = parseNoteReference(referenceValue);
-    const result = await this.request(
-      'GET',
-      buildS3V4NoteObjectUrl(this.endpoint, this.bucket, reference.objectId),
-      undefined,
-      {},
-      objectResponseLimit('note'),
-    );
-    if (result.status === 404) return { status: 'missing' };
-    this.requireSuccess(result);
-    if (hashS3V4Object(result.body) !== reference.sha256) {
-      throw new Error('The S3 Note object digest does not match its manifest reference.');
-    }
-    const encrypted = parseEncryptedS3ObjectV4(parseJsonBody(result.body, 'Note object'));
-    if (encrypted.objectType !== 'note' || encrypted.objectId !== reference.objectId) {
-      throw new Error('The S3 Note object is invalid.');
-    }
-    if (reference.encryptionKeyId !== encrypted.encryption.keyId) {
-      throw new Error('The S3 Note object encryption identity does not match its manifest reference.');
-    }
-    const object = this.decryptNote(encrypted);
-    if (object.note.id !== reference.id || hashS3V4NoteContent(object) !== reference.contentHash) {
-      throw new Error('The S3 Note object does not match its manifest reference.');
-    }
-    return {
-      status: 'found',
-      object,
-      encrypted,
-      reference,
-      encryptionKeyId: encrypted.encryption.keyId,
-    };
-  }
-
-  public async putNote(objectValue: ServiceManagerNoteObjectV4): Promise<S3V4NoteWriteResult> {
-    const object = parseServiceManagerNoteObjectV4(objectValue);
-    const plaintext = serializePlainS3ObjectV4(object, 'note');
-    const contentHash = sha256Hex(JSON.stringify(object.note));
-    const encrypted = encryptParsedS3ObjectV4(
-      object,
-      this.syncEncryptionKeyMaterial,
-      this.createRandomBytes,
-      this.syncEncryptionKeyId,
-      plaintext,
-    );
-    const body = JSON.stringify(encrypted);
-    const reference: S3V4NoteReference = {
-      id: object.note.id,
-      objectId: object.objectId,
-      sha256: hashS3V4Object(body),
-      contentHash,
-      encryptionKeyId: this.syncEncryptionKeyId,
-    };
-    const result = await this.request(
-      'PUT',
-      buildS3V4NoteObjectUrl(this.endpoint, this.bucket, object.objectId),
-      body,
-      { ifNoneMatch: '*' },
-    );
-    if (result.status === 409 || result.status === 412) return { status: 'conflict' };
-    this.requireSuccess(result);
-    const etag = responseEtag(result.headers, false);
-    return {
-      status: 'written',
-      reference,
-      byteLength: Buffer.byteLength(body, 'utf8'),
-      ...(etag ? { etag } : {}),
-    };
-  }
-
-  public async getNotesTree(referenceValue: S3V4NotesTreeReference): Promise<S3V4NotesTreeReadResult> {
-    const reference = parseS3V4NotesTreeReference(referenceValue);
-    const result = await this.request(
-      'GET',
-      buildS3V4NotesTreeObjectUrl(this.endpoint, this.bucket, reference.objectId),
-      undefined,
-      {},
-      objectResponseLimit('notes-tree'),
-    );
-    if (result.status === 404) return { status: 'missing' };
-    this.requireSuccess(result);
-    if (hashS3V4Object(result.body) !== reference.sha256) {
-      throw new Error('The S3 Notes tree object digest does not match its manifest reference.');
-    }
-    const encrypted = parseEncryptedS3ObjectV4(parseJsonBody(result.body, 'Notes tree object'));
-    if (encrypted.objectType !== 'notes-tree' || encrypted.objectId !== reference.objectId) {
-      throw new Error('The S3 Notes tree object is invalid.');
-    }
-    if (reference.encryptionKeyId !== encrypted.encryption.keyId) {
-      throw new Error('The S3 Notes tree encryption identity does not match its manifest reference.');
-    }
-    const object = this.decryptNotesTree(encrypted);
-    if (hashS3V4NotesTreeContent(object) !== reference.contentHash) {
-      throw new Error('The S3 Notes tree object does not match its manifest reference.');
-    }
-    return {
-      status: 'found',
-      object,
-      encrypted,
-      reference,
-      encryptionKeyId: encrypted.encryption.keyId,
-    };
-  }
-
-  public async putNotesTree(
-    objectValue: ServiceManagerNotesTreeObjectV4,
-  ): Promise<S3V4NotesTreeWriteResult> {
-    const object = parseServiceManagerNotesTreeObjectV4(objectValue);
-    const plaintext = serializePlainS3ObjectV4(object, 'notes-tree');
-    const contentHash = sha256Hex(JSON.stringify(object.tree));
-    const encrypted = encryptParsedS3ObjectV4(
-      object,
-      this.syncEncryptionKeyMaterial,
-      this.createRandomBytes,
-      this.syncEncryptionKeyId,
-      plaintext,
-    );
-    const body = JSON.stringify(encrypted);
-    const reference: S3V4NotesTreeReference = {
-      objectId: object.objectId,
-      sha256: hashS3V4Object(body),
-      contentHash,
-      encryptionKeyId: this.syncEncryptionKeyId,
-    };
-    const result = await this.request(
-      'PUT',
-      buildS3V4NotesTreeObjectUrl(this.endpoint, this.bucket, object.objectId),
-      body,
-      { ifNoneMatch: '*' },
-    );
-    if (result.status === 409 || result.status === 412) return { status: 'conflict' };
-    this.requireSuccess(result);
-    const etag = responseEtag(result.headers, false);
-    return {
-      status: 'written',
-      reference,
-      byteLength: Buffer.byteLength(body, 'utf8'),
       ...(etag ? { etag } : {}),
     };
   }
@@ -1594,30 +867,12 @@ export class S3V4ObjectStore {
   }
 
   private decryptManifest(encrypted: EncryptedS3ObjectV4): ServiceManagerSyncManifestV4 {
-    return this.decryptWithAvailableKeys(encrypted, 'manifest') as ServiceManagerSyncManifestV4;
-  }
-
-  private decryptNote(encrypted: EncryptedS3ObjectV4): ServiceManagerNoteObjectV4 {
-    return this.decryptWithAvailableKeys(encrypted, 'note') as ServiceManagerNoteObjectV4;
-  }
-
-  private decryptNotesTree(encrypted: EncryptedS3ObjectV4): ServiceManagerNotesTreeObjectV4 {
-    return this.decryptWithAvailableKeys(encrypted, 'notes-tree') as ServiceManagerNotesTreeObjectV4;
-  }
-
-  private decryptWithAvailableKeys(
-    encrypted: EncryptedS3ObjectV4,
-    expectedType: S3V4ObjectType,
-  ): PlainS3ObjectV4 {
     const keyId = encrypted.encryption.keyId;
     if (keyId === this.syncEncryptionKeyId) {
-      return decryptParsedS3ObjectV4(encrypted, this.syncEncryptionKeyMaterial, expectedType);
+      return decryptParsedS3ManifestV4(encrypted, this.syncEncryptionKeyMaterial);
     }
-    if (
-      this.previousSyncEncryptionKeyMaterial
-      && keyId === this.previousSyncEncryptionKeyId
-    ) {
-      return decryptParsedS3ObjectV4(encrypted, this.previousSyncEncryptionKeyMaterial, expectedType);
+    if (this.previousSyncEncryptionKeyMaterial && keyId === this.previousSyncEncryptionKeyId) {
+      return decryptParsedS3ManifestV4(encrypted, this.previousSyncEncryptionKeyMaterial);
     }
     throw new Error('The Sync Encryption Key does not match the S3 data.');
   }

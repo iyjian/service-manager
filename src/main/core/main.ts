@@ -3,7 +3,7 @@ import { createNotesServerHost } from '../notesServer/hostSelection';
 import { registerClipboardHistory } from './clipboardHistory';
 import { PrivateKeyVault } from '../vault/privateKeyVault';
 import { registerVaultIpc } from '../vault/ipc';
-import { RemoteNotesBackend, LocalNotesBackend } from '../notesServer/backend';
+import { RemoteNotesBackend } from '../notesServer/backend';
 import { NotesServerSettings } from '../notesServer/settings';
 import { NotesServerDeployment } from '../notesServer/deployment';
 import { registerNotesServerIpc } from '../notesServer/ipc';
@@ -41,7 +41,7 @@ import type {
   NoteShareView,
   NoteSummary,
   NoteTreeExpansionRequest,
-  NotesWorkspaceSnapshot,
+  NotesTreeSnapshot,
   NotesWorkspaceDelta,
   LlmModelsDraft,
   PrivateKeyImportResult,
@@ -113,20 +113,13 @@ import { registerSshTerminalIpc } from '../ssh/sshTerminalIpc';
 import { LocalTerminalRuntime } from '../terminal/localTerminalRuntime';
 import { registerLocalTerminalIpc } from '../terminal/localTerminalIpc';
 import { AppQuitCoordinator } from './quitCoordinator';
-import { confirmApplicationQuit } from './quitConfirmation';
 import {
   NOTE_LIMITS,
-  classifyNoteDraftRecovery,
   normalizeNoteDraft,
   normalizeNoteSnapshot,
   type NoteTombstone,
   type NotesSnapshot,
 } from '../notes/notesStore';
-import { NotesTreeStore } from '../notes/notesTreeStore';
-import { NotesTreeViewStore } from '../notes/notesTreeViewStore';
-import { NotesWorkspaceApplyCoordinator } from '../notes/notesWorkspaceApply';
-import { SqliteNotesStore } from '../notes/sqliteNotesStore';
-import { NotesDatabaseSync, hashNotesDatabaseState, type SharedNotes } from '../s3/notesDatabaseSync';
 import { UiPreferencesStore } from './uiPreferencesStore';
 import {
   NotesShareSettingsStore,
@@ -137,10 +130,7 @@ import { fetchLlmModels } from '../llm/llmModels';
 import { SqlCredentialsStore } from '../sql/sqlCredentialsStore';
 import { SqlRuntime } from '../sql/sqlRuntime';
 import { exportSqlResult, parseSqlExportInput } from '../sql/sqlExport';
-import {
-  S3SyncRuntime,
-  type S3LocalChange,
-} from '../s3/s3Sync';
+import { S3SyncRuntime } from '../s3/s3Sync';
 import {
   createNotesAttachmentPreview,
   noteAttachmentPreviewKind,
@@ -178,13 +168,8 @@ import {
 const forwardOwners = new Map<string, string>();
 let store: ServiceStore | null = null;
 let privateKeyVault: PrivateKeyVault;
-let notesStore: SqliteNotesStore | null = null;
 let notesServerSettings: NotesServerSettings | undefined;
 let remoteNotes: RemoteNotesBackend | undefined;
-const localNotes = new LocalNotesBackend();
-let notesTreeStore: NotesTreeStore | null = null;
-let notesTreeViewStore: NotesTreeViewStore | null = null;
-let notesWorkspaceApplyCoordinator: NotesWorkspaceApplyCoordinator | null = null;
 let uiPreferencesStore: UiPreferencesStore | null = null;
 let notesShareSettingsStore: NotesShareSettingsStore | null = null;
 let llmSettingsStore: LlmSettingsStore | null = null;
@@ -430,31 +415,15 @@ async function renderNotePdf(documentHtml: string): Promise<Buffer> {
   }
 }
 
-function getNotesStore(): SqliteNotesStore {
-  if (remoteNotes?.enabled) return remoteNotes.store;
-  if (!notesStore) {
-    throw new Error('Notes store is not initialized.');
-  }
-  return notesStore;
+function getRemoteNotes(): RemoteNotesBackend {
+  if (!remoteNotes) throw new Error('Notes Server is not initialized.');
+  return remoteNotes;
 }
 
-function getNotesTreeStore(): NotesTreeStore {
-  if (remoteNotes?.enabled) return remoteNotes.tree;
-  if (!notesTreeStore) throw new Error('Notes tree is not initialized.');
-  return notesTreeStore;
-}
-
-function getNotesTreeViewStore(): NotesTreeViewStore {
-  if (remoteNotes?.enabled) return remoteNotes.view;
-  if (!notesTreeViewStore) throw new Error('Notes tree view is not initialized.');
-  return notesTreeViewStore;
-}
-
-function getNotesWorkspaceApplyCoordinator(): NotesWorkspaceApplyCoordinator {
-  if (remoteNotes?.enabled) return remoteNotes.coordinator;
-  if (!notesWorkspaceApplyCoordinator) throw new Error('Notes workspace apply is not initialized.');
-  return notesWorkspaceApplyCoordinator;
-}
+function getNotesStore(): RemoteNotesBackend['store'] { return getRemoteNotes().store; }
+function getNotesTreeStore(): RemoteNotesBackend['tree'] { return getRemoteNotes().tree; }
+function getNotesTreeViewStore(): RemoteNotesBackend['view'] { return getRemoteNotes().view; }
+function getNotesWorkspaceApplyCoordinator(): RemoteNotesBackend['coordinator'] { return getRemoteNotes().coordinator; }
 
 function getUiPreferencesStore(): UiPreferencesStore {
   if (!uiPreferencesStore) {
@@ -525,28 +494,6 @@ function assertNotesWorkspaceSafe(): void {
   if (notesWorkspaceUnsafe) {
     throw new Error('The Notes workspace could not be restored completely. Restart the application before editing Notes.');
   }
-}
-
-function mutateNotesSharedData<T>(
-  operation: () => Promise<T>,
-  change: S3LocalChange | ((result: T) => S3LocalChange) = { kind: 'full' },
-): Promise<T> {
-  return runS3SharedDataMutation(async () => {
-    assertNotesWorkspaceSafe();
-    if (!remoteNotes?.enabled) s3SyncRuntime?.assertNotesEditable();
-    const result = await operation();
-    if (!remoteNotes?.enabled) s3SyncRuntime?.markLocalChange(typeof change === 'function' ? change(result) : change);
-    return result;
-  });
-}
-
-function notesWorkspaceSnapshot(): NotesWorkspaceSnapshot {
-  assertNotesWorkspaceSafe();
-  return {
-    notes: getNotesStore().list().map(noteSummary),
-    tree: getNotesTreeStore().snapshot(),
-    expandedNoteIds: getNotesTreeViewStore().snapshot().expandedNoteIds,
-  };
 }
 
 function noteSummary(note: Note): NoteSummary {
@@ -871,20 +818,6 @@ function validateNoteDraftRecoveries(value: unknown): NoteDraftRecoveryInput[] {
   });
 }
 
-function conflictRecoveryDraft(draft: NoteDraft): NoteDraft {
-  const suffix = ' (Conflict)';
-  const normalizedName = draft.name.trim() || 'Untitled note';
-  const available = Math.max(1, NOTE_LIMITS.nameCharacters - suffix.length);
-  const baseName = normalizedName.endsWith(suffix)
-    ? normalizedName.slice(0, NOTE_LIMITS.nameCharacters)
-    : `${normalizedName.slice(0, available).trimEnd()}${suffix}`;
-  const hasConflictTag = draft.tags.some((tag) => tag.trim().toLocaleLowerCase() === 'conflict');
-  const tags = hasConflictTag
-    ? [...draft.tags]
-    : [...draft.tags.slice(0, Math.max(0, NOTE_LIMITS.tags - 1)), 'Conflict'];
-  return { ...draft, name: baseName, tags };
-}
-
 function noteSubtreeIds(rootId: string): string[] {
   const tree = getNotesTreeStore().snapshot();
   if (!tree.nodes.some((node) => node.noteId === rootId)) return [];
@@ -904,12 +837,6 @@ function noteSubtreeIds(rootId: string): string[] {
   return result;
 }
 
-function sameNoteIds(left: readonly string[], right: readonly string[]): boolean {
-  if (left.length !== right.length) return false;
-  const expected = new Set(left);
-  return expected.size === left.length && right.every((id) => expected.has(id));
-}
-
 function noteDeletePreview(rootId: string): NoteDeletePreview | null {
   const note = getNotesStore().get(rootId);
   const expectedIds = noteSubtreeIds(rootId);
@@ -921,7 +848,7 @@ function noteDeletePreview(rootId: string): NoteDeletePreview | null {
 async function restoreNotesWorkspace(
   notes: NotesSnapshot,
   tombstones: NoteTombstone[],
-  tree: ReturnType<NotesTreeStore['snapshot']>,
+  tree: NotesTreeSnapshot,
   expandedNoteIds: string[],
 ): Promise<void> {
   const activeIds = notes.notes.map((note) => note.id);
@@ -1158,6 +1085,15 @@ function publishPersistentDataReload(
     ...(options.notesDelta ? { notesDelta: options.notesDelta } : {}),
   });
   return true;
+}
+
+function publishSettingsDataReload(hostsChanged: boolean): void {
+  persistentDataGeneration += 1;
+  broadcast(IPC_CHANNELS.persistentDataReloaded, {
+    generation: persistentDataGeneration,
+    source: 's3',
+    ...(hostsChanged ? { hostsChanged: true } : {}),
+  });
 }
 
 function serviceKey(hostId: string, serviceId: string): string {
@@ -1469,9 +1405,6 @@ async function shutdownRuntimesForQuit(): Promise<void> {
   const shutdownResults = await Promise.allSettled([
     hostRuntimeReconciler.shutdown(),
     Promise.resolve().then(() => remoteNotes?.close()),
-    Promise.resolve().then(() => notesStore?.flush()),
-    Promise.resolve().then(() => notesTreeStore?.flush()),
-    Promise.resolve().then(() => notesTreeViewStore?.flush()),
     Promise.resolve().then(() => uiPreferencesStore?.flush()),
     Promise.resolve().then(() => notesShareSettingsStore?.flush()),
     Promise.resolve().then(() => llmSettingsStore?.flush()),
@@ -1489,8 +1422,6 @@ async function shutdownRuntimesForQuit(): Promise<void> {
     }
   }
 
-  await notesStore?.close().catch((error) => logRuntimeError('app:shutdown', error, { operation: 'notes-close' }));
-
   await flushSentry();
   await flushRuntimeLog();
 }
@@ -1500,30 +1431,31 @@ function requestQuitAfterRuntimeShutdown(signal = false): void {
 }
 
 async function prepareNotesForQuit(): Promise<boolean> {
-  const apply = notesStore ? await prepareRendererNotesPersistentApply() : undefined;
+  const apply = await prepareRendererNotesPersistentApply();
   let quitting = false;
   try {
-    if (remoteNotes?.enabled) {
-      const state = remoteNotes.status();
-      const result = await dialog.showMessageBox({ type: state.pendingDrafts ? 'warning' : 'question', title: 'Quit Service Manager', message: 'Quit Service Manager?',
-        detail: state.pendingDrafts ? `${state.pendingDrafts} Notes draft(s) are saved locally and have not been saved to the server. They will be available when you reopen the app.` : 'Notes Server changes have been saved. The server will keep running.',
-        buttons: ['Cancel', state.pendingDrafts ? 'Quit with local drafts' : 'Quit'], defaultId: 0, cancelId: 0 });
-      quitting = result.response === 1; return quitting;
-    }
-    quitting = await confirmApplicationQuit({
-      state: async () => s3SyncRuntime ? s3SyncRuntime.getNotesQuitState() : { status: 'not-configured', pending: false },
-      choose: async (options) => {
-        const parent = primaryRendererWindow();
-        return (await (parent ? dialog.showMessageBox(parent, options) : dialog.showMessageBox(options))).response;
-      },
-      sync: async () => {
-        if (!s3SyncRuntime) throw new Error('Notes sync is unavailable.');
-        await s3SyncRuntime.uploadPendingNotes(true);
-      },
+    const state = getRemoteNotes().status();
+    const hasPendingWork = state.pendingDrafts > 0 || state.pendingRequests > 0;
+    const pendingDetail = state.pendingRequests > 0
+      ? ' The request is saved locally and will be replayed when you reopen the app.'
+      : '';
+    const result = await dialog.showMessageBox({
+      type: hasPendingWork ? 'warning' : 'question',
+      title: 'Quit Service Manager',
+      message: 'Quit Service Manager?',
+      detail: state.pendingDrafts
+        ? `${state.pendingDrafts} Notes draft(s) are saved locally and have not been saved to the server. They will be available when you reopen the app.${pendingDetail}`
+        : hasPendingWork
+          ? `A Notes Server write has not been confirmed.${pendingDetail}`
+          : 'Notes Server changes have been saved. The server will keep running.',
+      buttons: ['Cancel', hasPendingWork ? 'Quit with local changes' : 'Quit'],
+      defaultId: 0,
+      cancelId: 0,
     });
+    quitting = result.response === 1;
     return quitting;
   } finally {
-    if (!quitting && apply) releaseRendererNotesPersistentApply(apply);
+    if (!quitting) releaseRendererNotesPersistentApply(apply);
   }
 }
 
@@ -1700,75 +1632,12 @@ async function hostsForS3Snapshot(hosts: HostConfig[]): Promise<HostConfig[]> {
   }));
 }
 
-async function collectS3SharedAppDataUnlocked(includeNotes = true): Promise<S3SharedAppData> {
-  if (includeNotes) assertNotesWorkspaceSafe();
-  const activeNotesStore = getNotesStore();
-  if (includeNotes) await activeNotesStore.flush();
+async function collectS3SharedAppDataUnlocked(): Promise<S3SharedAppData> {
   const [proxy, snapshotHosts] = await Promise.all([
     getProxyRuntime().exportPersistentSnapshot(),
     hostsForS3Snapshot(getStore().listHosts()),
   ]);
-  return createS3SharedAppData({
-    hosts: snapshotHosts,
-    notes: includeNotes ? activeNotesStore.exportSnapshot() : { schemaVersion: 1, notes: [] },
-    notesTree: includeNotes ? getNotesTreeStore().snapshot() : { schemaVersion: 1, nodes: [] },
-    noteTombstones: includeNotes ? activeNotesStore.exportTombstones() : [],
-    proxy,
-  });
-}
-
-function localSharedNotes(): SharedNotes {
-  return {
-    schemaVersion: 2,
-    notes: getNotesStore().list(),
-    tombstones: getNotesStore().exportTombstones(),
-    tree: getNotesTreeStore().snapshot(),
-  };
-}
-
-async function captureNotesDatabase(): Promise<{ bytes: Buffer; hash: string }> {
-  if (remoteNotes?.enabled) throw new Error('Server Notes do not synchronize through S3.');
-  await flushRendererNotes();
-  return runS3SharedDataMutation(async () => {
-    assertNotesWorkspaceSafe();
-    await getNotesStore().flush();
-    await getNotesTreeStore().flush();
-    return { bytes: await getNotesStore().snapshotBytes(), hash: hashNotesDatabaseState(localSharedNotes()) };
-  });
-}
-
-async function decodeNotesDatabase(bytes: Buffer): Promise<SharedNotes> {
-  const snapshot = await SqliteNotesStore.decodeSnapshot(bytes, app.getPath('userData'));
-  return { schemaVersion: 2, notes: snapshot.notes.notes, tombstones: snapshot.tombstones, tree: snapshot.tree };
-}
-
-async function applyNotesDatabase(next: SharedNotes, expectedHash: string): Promise<boolean> {
-  if (remoteNotes?.enabled) return false;
-  const rendererApply = await prepareRendererNotesPersistentApply();
-  let releasedByReload = false;
-  try {
-    const delta = await runS3SharedDataMutation(async () => {
-      assertNotesWorkspaceSafe();
-      if (remoteNotes?.enabled) return undefined;
-      const previous = localSharedNotes();
-      if (hashNotesDatabaseState(previous) !== expectedHash) return undefined;
-      const previousView = getNotesTreeViewStore().snapshot().expandedNoteIds;
-      try {
-        return await getNotesWorkspaceApplyCoordinator().replace({
-          notes: { schemaVersion: 1, notes: next.notes }, tombstones: next.tombstones, tree: next.tree,
-        });
-      } catch (error) {
-        await restoreNotesWorkspace({ schemaVersion: 1, notes: previous.notes }, previous.tombstones,
-          previous.tree, previousView).catch(() => { notesWorkspaceUnsafe = true; });
-        throw error;
-      }
-    });
-    if (!delta) return false;
-    releasedByReload = publishPersistentDataReload('s3', rendererApply, { notesDelta: delta });
-    return true;
-  } finally {
-    if (!releasedByReload) releaseRendererNotesPersistentApply(rendererApply);
-  }
+  return createS3SharedAppData({ hosts: snapshotHosts, proxy });
 }
 
 function validateS3AppliedHosts(hosts: HostConfig[], currentHosts: HostConfig[]): HostConfig[] {
@@ -1810,122 +1679,56 @@ async function stopAndClearHostRuntime(hosts: HostConfig[]): Promise<void> {
 async function applyS3SharedAppData(
   data: S3SharedAppData,
   expectedLocal?: S3SharedAppData,
-  preserveNotes = false,
 ): Promise<boolean> {
-  // Drain outside the shared-data queue: a refresh may be waiting to persist its result.
   await hostRuntimeReconciler.drain();
-  // Freeze before flushing so a keystroke cannot land between the final
-  // expected-local check and the whole-workspace replacement.
-  const rendererApply = preserveNotes
-    ? { id: randomUUID(), windows: [] }
-    : await prepareRendererNotesPersistentApply();
-  let reloadOwnsRelease = false;
   let changed = false;
-  let appliedHostsChanged = false;
-  let notesDelta: NotesWorkspaceDelta | undefined;
-  try {
-    const applied = await runNotesMutation(async () => {
-      if (expectedLocal) {
-        const currentShared = await collectS3SharedAppDataUnlocked(!preserveNotes);
-        if (!isDeepStrictEqual(currentShared, expectedLocal)) return false;
-      }
-
-      const currentHosts = getStore().listHosts();
-      const currentNotes = getNotesStore().exportSnapshot();
-      const currentNoteTombstones = getNotesStore().exportTombstones();
-      const currentNotesTree = getNotesTreeStore().snapshot();
-      const currentExpandedNoteIds = getNotesTreeViewStore().snapshot().expandedNoteIds;
-      const currentProxy = await getProxyRuntime().exportPersistentSnapshot();
-      const staged = stageS3SharedAppDataForLocalApply(preserveNotes ? { ...data, notes: localSharedNotes() } : data, {
-        hosts: currentHosts,
-        proxy: currentProxy,
-      });
-      const nextHosts = validateS3AppliedHosts(staged.hosts, currentHosts);
-      const hostsChanged = !isDeepStrictEqual(currentHosts, nextHosts);
-      const notesChanged = !isDeepStrictEqual(currentNotes, staged.notes)
-        || !isDeepStrictEqual(currentNoteTombstones, staged.noteTombstones);
-      const notesTreeChanged = !isDeepStrictEqual(currentNotesTree, staged.notesTree);
-      const proxyChanged = !isDeepStrictEqual(currentProxy, staged.proxy);
-      appliedHostsChanged = hostsChanged;
-      changed = hostsChanged || notesChanged || notesTreeChanged || proxyChanged;
-      if (!changed) return true;
-
+  let hostsApplied = false;
+  const applied = await runS3SharedDataMutation(async () => {
+    if (expectedLocal && !isDeepStrictEqual(await collectS3SharedAppDataUnlocked(), expectedLocal)) return false;
+    const currentHosts = getStore().listHosts();
+    const currentProxy = await getProxyRuntime().exportPersistentSnapshot();
+    const staged = stageS3SharedAppDataForLocalApply(data, { hosts: currentHosts, proxy: currentProxy });
+    const nextHosts = validateS3AppliedHosts(staged.hosts, currentHosts);
+    const hostsChanged = !isDeepStrictEqual(currentHosts, nextHosts);
+    const proxyChanged = !isDeepStrictEqual(currentProxy, staged.proxy);
+    changed = hostsChanged || proxyChanged;
+    hostsApplied = hostsChanged;
+    if (!changed) return true;
+    if (hostsChanged) await stopAndClearHostRuntime(currentHosts);
+    try {
+      if (proxyChanged) await getProxyRuntime().importPersistentSnapshot(staged.proxy);
       if (hostsChanged) {
-        await stopAndClearHostRuntime(currentHosts);
+        await getStore().replaceHosts(nextHosts);
+        sshTerminalRuntime.reconcileHosts(nextHosts);
       }
-      try {
-        if (notesChanged || notesTreeChanged) {
-          notesDelta = await getNotesWorkspaceApplyCoordinator().replace({
-            notes: staged.notes,
-            tombstones: staged.noteTombstones,
-            tree: staged.notesTree,
-          });
-        }
-        if (proxyChanged) await getProxyRuntime().importPersistentSnapshot(staged.proxy);
-        if (hostsChanged) {
-          await getStore().replaceHosts(nextHosts);
-          sshTerminalRuntime.reconcileHosts(nextHosts);
-        }
-      } catch (error) {
-        const rollbackErrors: unknown[] = [];
-        let notesRollbackIncomplete = false;
-        if (notesChanged || notesTreeChanged) {
-          await restoreNotesWorkspace(
-            currentNotes,
-            currentNoteTombstones,
-            currentNotesTree,
-            currentExpandedNoteIds,
-          )
-            .catch((rollback) => {
-              notesRollbackIncomplete = true;
-              rollbackErrors.push(rollback);
-            });
-        }
-        if (proxyChanged) await getProxyRuntime().importPersistentSnapshot(currentProxy).catch((rollback) => rollbackErrors.push(rollback));
-        if (hostsChanged) await getStore().replaceHosts(currentHosts).catch((rollback) => rollbackErrors.push(rollback));
-        if (hostsChanged) {
-          syncKnownForwards(currentHosts);
-          for (const host of currentHosts) await autoStartHostRules(host);
-        }
-        if (rollbackErrors.length > 0) {
-          if (notesRollbackIncomplete) notesWorkspaceUnsafe = true;
-          throw new Error('Cloud data could not be applied and the local rollback was incomplete. Restart the application before editing data.');
-        }
-        throw error;
-      }
-
+    } catch (error) {
+      const rollbackErrors: unknown[] = [];
+      if (proxyChanged) await getProxyRuntime().importPersistentSnapshot(currentProxy).catch(rollback => rollbackErrors.push(rollback));
+      if (hostsChanged) await getStore().replaceHosts(currentHosts).catch(rollback => rollbackErrors.push(rollback));
       if (hostsChanged) {
-        syncKnownForwards(nextHosts);
-        for (const host of nextHosts) await autoStartHostRules(host);
+        syncKnownForwards(currentHosts);
+        for (const host of currentHosts) await autoStartHostRules(host);
       }
-      return true;
-    });
-    if (applied && changed) {
-      reloadOwnsRelease = publishPersistentDataReload('s3', rendererApply, {
-        hostsChanged: appliedHostsChanged,
-        ...(notesDelta ? { notesDelta } : {}),
-      });
+      if (rollbackErrors.length > 0) {
+        throw new Error('Cloud settings could not be applied and the local rollback was incomplete. Restart the application before editing settings.');
+      }
+      throw error;
     }
-    return applied;
-  } finally {
-    if (!reloadOwnsRelease) releaseRendererNotesPersistentApply(rendererApply);
-  }
+    if (hostsChanged) {
+      syncKnownForwards(nextHosts);
+      for (const host of nextHosts) await autoStartHostRules(host);
+    }
+    return true;
+  });
+  if (applied && changed) publishSettingsDataReload(hostsApplied);
+  return applied;
 }
 
 function handleNotes(channel: string, handler: (event: Electron.IpcMainInvokeEvent, ...args: any[]) => Promise<any>): void {
-  const mutations = new Set<string>([IPC_CHANNELS.notesCreate, IPC_CHANNELS.notesUpdate, IPC_CHANNELS.notesMove, IPC_CHANNELS.notesDelete, IPC_CHANNELS.notesRecoverDrafts]);
-  ipcMain.handle(channel, async (event, ...args) => {
-    const backend = remoteNotes?.enabled ? remoteNotes : localNotes;
-    if (backend === remoteNotes && channel === IPC_CHANNELS.notesUpdate) {
-      const input = args[0]; await remoteNotes!.preserve(input.id, input.expectedNote, input.draft);
-    }
-    const result = await backend.run(() => handler(event, ...args), mutations.has(channel));
-    if (backend === remoteNotes && channel === IPC_CHANNELS.notesUpdate) await remoteNotes!.clearDraft(args[0].id);
-    return result;
-  });
+  ipcMain.handle(channel, (event, ...args) => getRemoteNotes().run(() => handler(event, ...args)));
 }
 function runNotesMutation<T>(operation: () => Promise<T>): Promise<T> {
-  return (remoteNotes?.enabled ? remoteNotes : localNotes).run(() => runS3SharedDataMutation(operation), true);
+  return getRemoteNotes().run(operation, true);
 }
 
 function registerIpcHandlers(): void {
@@ -1944,206 +1747,66 @@ function registerIpcHandlers(): void {
     return toView(hosts);
   });
 
-  handleNotes(IPC_CHANNELS.notesList, async () => runS3SharedDataMutation(async () => {
+  handleNotes(IPC_CHANNELS.notesList, async () => {
     assertNotesWorkspaceSafe();
     return getNotesStore().list().map(noteSummary);
-  }));
-  handleNotes(IPC_CHANNELS.notesWorkspace, async () => (
-    runS3SharedDataMutation(async () => notesWorkspaceSnapshot())
-  ));
-  handleNotes(IPC_CHANNELS.notesGet, async (_event, idValue: unknown) => (
-    runS3SharedDataMutation(async () => {
-      assertNotesWorkspaceSafe();
-      const note = getNotesStore().get(validateNoteId(idValue));
-      if (!note) throw new Error('Note not found.');
-      return note;
-    })
-  ));
-  handleNotes(IPC_CHANNELS.notesSearch, async (_event, inputValue: unknown) => (
-    runS3SharedDataMutation(async () => {
-      assertNotesWorkspaceSafe();
-      if (!isRecord(inputValue)
-        || typeof inputValue.query !== 'string'
-        || inputValue.query.length > 512) {
-        throw new Error('Note search is invalid.');
-      }
-      const activeNote = inputValue.activeNote === undefined ? undefined : normalizeNoteSnapshot(inputValue.activeNote);
-      return getNotesStore().search(inputValue.query, activeNote);
-    })
-  ));
-  handleNotes(IPC_CHANNELS.notesCreate, async (_event, placementValue: unknown) => {
-    const placement = validateNotePlacement(placementValue, true);
-    let createdNoteId: string | undefined;
-    return mutateNotesSharedData(async () => {
-      const previousNotes = getNotesStore().exportSnapshot();
-      const previousTombstones = getNotesStore().exportTombstones();
-      const previousTree = getNotesTreeStore().snapshot();
-      const previousExpanded = getNotesTreeViewStore().snapshot().expandedNoteIds;
-      try {
-        const note = await getNotesStore().create();
-        createdNoteId = note.id;
-        await getNotesTreeStore().insert(note.id, placement.parentId, placement.beforeNoteId);
-        if (placement.parentId !== null) {
-          await getNotesTreeViewStore().set(
-            placement.parentId,
-            true,
-            getNotesStore().list().map((candidate) => candidate.id),
-          );
-        }
-        return notesWorkspaceSnapshot();
-      } catch (error) {
-        await restoreNotesWorkspace(previousNotes, previousTombstones, previousTree, previousExpanded);
-        throw error;
-      }
-    }, () => {
-      if (!createdNoteId) throw new Error('The created Note identity is unavailable.');
-      return { kind: 'notes', upsertIds: [createdNoteId], treeChanged: true };
-    });
   });
-  handleNotes(IPC_CHANNELS.notesUpdate, async (_event, payload: unknown) => {
-    if (!isRecord(payload)) {
-      throw new Error('Note update is invalid.');
+  handleNotes(IPC_CHANNELS.notesWorkspace, async () => getRemoteNotes().workspace());
+  handleNotes(IPC_CHANNELS.notesGet, async (_event, idValue: unknown) => {
+    assertNotesWorkspaceSafe();
+    const note = getNotesStore().get(validateNoteId(idValue));
+    if (!note) throw new Error('Note not found.');
+    return note;
+  });
+  handleNotes(IPC_CHANNELS.notesSearch, async (_event, inputValue: unknown) => {
+    assertNotesWorkspaceSafe();
+    if (!isRecord(inputValue)
+      || typeof inputValue.query !== 'string'
+      || inputValue.query.length > 512) {
+      throw new Error('Note search is invalid.');
     }
+    const activeNote = inputValue.activeNote === undefined ? undefined : normalizeNoteSnapshot(inputValue.activeNote);
+    return getNotesStore().search(inputValue.query, activeNote);
+  });
+  ipcMain.handle(IPC_CHANNELS.notesCreate, async (_event, placementValue: unknown) => {
+    const placement = validateNotePlacement(placementValue, true);
+    await getRemoteNotes().create(placement);
+    return getRemoteNotes().workspace();
+  });
+  ipcMain.handle(IPC_CHANNELS.notesUpdate, async (_event, payload: unknown) => {
+    if (!isRecord(payload)) throw new Error('Note update is invalid.');
     const id = validateNoteId(payload.id);
     const draft = normalizeNoteDraft(payload.draft);
     const expectedNote = normalizeNoteSnapshot(payload.expectedNote);
-    if (expectedNote.id !== id) throw new Error('Note update base is invalid.');
-    return mutateNotesSharedData(async () => {
-      const current = remoteNotes?.enabled ? getNotesStore().get(id) : undefined;
-      if (current && isDeepStrictEqual(normalizeNoteDraft(current), draft)) return current;
-      return getNotesStore().compareAndUpdate(id, expectedNote, draft);
-    }, { kind: 'notes', upsertIds: [id] });
+    return getRemoteNotes().update(id, expectedNote, draft);
   });
-  handleNotes(IPC_CHANNELS.notesMove, async (_event, inputValue: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.notesMove, async (_event, inputValue: unknown) => {
     const input = validateNoteMove(inputValue);
-    return mutateNotesSharedData(async () => {
-      const previousNotes = getNotesStore().exportSnapshot();
-      const previousTombstones = getNotesStore().exportTombstones();
-      const activeIds = getNotesStore().list().map((candidate) => candidate.id);
-      const previousTree = getNotesTreeStore().snapshot();
-      const previousExpanded = getNotesTreeViewStore().snapshot().expandedNoteIds;
-      try {
-        await getNotesTreeStore().move(input.noteId, input.parentId, input.beforeNoteId);
-        if (input.parentId !== null) {
-          await getNotesTreeViewStore().set(input.parentId, true, activeIds);
-        }
-        return notesWorkspaceSnapshot();
-      } catch (error) {
-        await restoreNotesWorkspace(previousNotes, previousTombstones, previousTree, previousExpanded);
-        throw error;
-      }
-    }, { kind: 'notes', treeChanged: true });
+    await getRemoteNotes().move(input);
+    return getRemoteNotes().workspace();
   });
   handleNotes(IPC_CHANNELS.notesTreeExpanded, async (_event, inputValue: unknown) => {
     const input = validateNoteTreeExpansion(inputValue);
-    return runS3SharedDataMutation(async () => {
-      assertNotesWorkspaceSafe();
-      const activeIds = getNotesStore().listIds();
-      const activeIdSet = new Set(activeIds);
-      const requestedIds = 'noteIds' in input ? input.noteIds : [input.noteId];
-      const expandableIds = requestedIds.filter((noteId) => activeIdSet.has(noteId));
-      if (expandableIds.length === 0) {
-        return getNotesTreeViewStore().snapshot().expandedNoteIds;
-      }
-      return (await getNotesTreeViewStore().setMany(
-        expandableIds,
-        input.expanded,
-        activeIds,
-      )).expandedNoteIds;
-    });
+    assertNotesWorkspaceSafe();
+    const activeIds = getNotesStore().listIds();
+    const activeIdSet = new Set(activeIds);
+    const requestedIds = 'noteIds' in input ? input.noteIds : [input.noteId];
+    const expandableIds = requestedIds.filter(noteId => activeIdSet.has(noteId));
+    if (expandableIds.length === 0) return getNotesTreeViewStore().snapshot().expandedNoteIds;
+    return (await getNotesTreeViewStore().setMany(expandableIds, input.expanded, activeIds)).expandedNoteIds;
   });
   handleNotes(IPC_CHANNELS.notesDeletePreview, async (_event, idValue: unknown) => {
     const id = validateNoteId(idValue);
-    return runS3SharedDataMutation(async () => {
-      assertNotesWorkspaceSafe();
-      return noteDeletePreview(id);
-    });
+    assertNotesWorkspaceSafe();
+    return noteDeletePreview(id);
   });
-  handleNotes(IPC_CHANNELS.notesDelete, async (_event, inputValue: unknown) => {
+  ipcMain.handle(IPC_CHANNELS.notesDelete, async (_event, inputValue: unknown) => {
     const input = validateNoteDelete(inputValue);
-    return runS3SharedDataMutation(async () => {
-      assertNotesWorkspaceSafe();
-      if (!remoteNotes?.enabled) s3SyncRuntime?.assertNotesEditable();
-      const deletedIds = noteSubtreeIds(input.id);
-      if (!sameNoteIds(deletedIds, input.expectedIds)) {
-        return { status: 'changed' as const, preview: noteDeletePreview(input.id) };
-      }
-      if (deletedIds.length === 0) {
-        return {
-          status: 'deleted' as const,
-          deletedIds,
-          tree: getNotesTreeStore().snapshot(),
-          expandedNoteIds: getNotesTreeViewStore().snapshot().expandedNoteIds,
-        };
-      }
-      const previousNotes = getNotesStore().exportSnapshot();
-      const previousTombstones = getNotesStore().exportTombstones();
-      const previousTree = getNotesTreeStore().snapshot();
-      const previousExpanded = getNotesTreeViewStore().snapshot().expandedNoteIds;
-      try {
-        const persistedDeletedIds = await getNotesStore().deleteMany(deletedIds);
-        if (!sameNoteIds(deletedIds, persistedDeletedIds)) {
-          throw new Error('The confirmed Notes subtree could not be deleted completely.');
-        }
-        const tree = await getNotesTreeStore().removeIds(deletedIds);
-        const expanded = await getNotesTreeViewStore().replaceActiveIds(
-          getNotesStore().list().map((note) => note.id),
-        );
-        if (!remoteNotes?.enabled) s3SyncRuntime?.markLocalChange({
-          kind: 'notes',
-          deleteIds: deletedIds,
-          treeChanged: true,
-        });
-        return {
-          status: 'deleted' as const,
-          deletedIds,
-          tree,
-          expandedNoteIds: expanded.expandedNoteIds,
-        };
-      } catch (error) {
-        await restoreNotesWorkspace(previousNotes, previousTombstones, previousTree, previousExpanded);
-        throw error;
-      }
-    });
+    assertNotesWorkspaceSafe();
+    return getRemoteNotes().delete(input);
   });
-  handleNotes(IPC_CHANNELS.notesRecoverDrafts, async (_event, inputValue: unknown) => {
-    const recoveries = validateNoteDraftRecoveries(inputValue);
-    return mutateNotesSharedData(async () => {
-      const previousNotes = getNotesStore().exportSnapshot();
-      const previousTombstones = getNotesStore().exportTombstones();
-      const previousTree = getNotesTreeStore().snapshot();
-      const previousExpanded = getNotesTreeViewStore().snapshot().expandedNoteIds;
-      const recovered: Array<{ originalId: string; noteId: string; conflict: boolean }> = [];
-      const activeIds = new Set(previousNotes.notes.map((note) => note.id));
-      try {
-        for (const recovery of recoveries) {
-          const current = getNotesStore().list().find((note) => note.id === recovery.originalId);
-          const decision = classifyNoteDraftRecovery(current, recovery.expectedNote, recovery.draft);
-          if (decision === 'already-saved' && current) {
-            recovered.push({ originalId: recovery.originalId, noteId: current.id, conflict: false });
-            continue;
-          }
-          if (decision === 'update') {
-            const note = await getNotesStore().update(recovery.originalId, recovery.draft);
-            recovered.push({ originalId: recovery.originalId, noteId: note.id, conflict: false });
-            continue;
-          }
-          const created = await getNotesStore().create();
-          const note = await getNotesStore().update(created.id, conflictRecoveryDraft(recovery.draft));
-          await getNotesTreeStore().insert(note.id, null);
-          activeIds.add(note.id);
-          recovered.push({ originalId: recovery.originalId, noteId: note.id, conflict: true });
-        }
-        return { recovered, workspace: notesWorkspaceSnapshot() };
-      } catch (error) {
-        await restoreNotesWorkspace(previousNotes, previousTombstones, previousTree, previousExpanded);
-        throw error;
-      }
-    }, ({ recovered }) => ({
-      kind: 'notes',
-      upsertIds: recovered.map((item) => item.noteId),
-      treeChanged: recovered.some((item) => item.conflict),
-    }));
+  ipcMain.handle(IPC_CHANNELS.notesRecoverDrafts, async (_event, inputValue: unknown) => {
+    return getRemoteNotes().recover(validateNoteDraftRecoveries(inputValue));
   });
   ipcMain.handle(IPC_CHANNELS.notesImageUpload, async (_event, input: unknown) =>
     getS3SyncRuntime().uploadNoteImage(input)
@@ -2471,7 +2134,6 @@ function registerIpcHandlers(): void {
         }
         const applied = await runNotesMutation(async () => {
           assertNotesWorkspaceSafe();
-          if (!remoteNotes?.enabled) s3SyncRuntime?.assertNotesEditable();
           const previousNotes = getNotesStore().exportSnapshot();
           const previousTombstones = getNotesStore().exportTombstones();
           const previousTree = getNotesTreeStore().snapshot();
@@ -2499,12 +2161,6 @@ function registerIpcHandlers(): void {
               await restoreNotesWorkspace(previousNotes, previousTombstones, previousTree, previousExpanded);
               throw error;
             }
-            if (!remoteNotes?.enabled) s3SyncRuntime?.markLocalChange({
-              kind: 'notes',
-              upsertIds: notesDelta.upsertedNotes.map((note) => note.id),
-              deleteIds: notesDelta.removedNoteIds,
-              treeChanged,
-            });
           }
           return { summary: merged.summary, changed: notesChanged || treeChanged, notesDelta };
         });
@@ -2670,9 +2326,6 @@ function registerIpcHandlers(): void {
     getS3SyncRuntime().revealS3SyncCredentials()
   );
   ipcMain.handle(IPC_CHANNELS.s3Sync, async () => getS3SyncRuntime().syncAllDataToS3());
-  ipcMain.handle(IPC_CHANNELS.notesSyncCheck, async () => remoteNotes?.enabled ? { status: 'ready', editable: true } : getS3SyncRuntime().checkNotesSync());
-  ipcMain.handle(IPC_CHANNELS.notesUploadOnLeave, async () => remoteNotes?.enabled ? undefined : getS3SyncRuntime().uploadPendingNotes());
-  ipcMain.handle(IPC_CHANNELS.notesSyncAllowOffline, async () => remoteNotes?.enabled ? { status: 'ready', editable: true } : getS3SyncRuntime().allowOfflineNotesEditing());
 
   ipcMain.handle(IPC_CHANNELS.exportConfig, async (): Promise<ConfigTransferResult | null> => {
     const hosts = getStore().listHosts();
@@ -3280,21 +2933,6 @@ app.whenReady()
     const hosts = store.listHosts();
     syncKnownForwards(hosts);
 
-    notesStore = new SqliteNotesStore(app.getPath('userData'));
-    await notesStore.load();
-
-    notesTreeStore = notesStore.createTreeStore();
-    await notesTreeStore.load(notesStore.list().map((note) => note.id));
-    notesTreeViewStore = new NotesTreeViewStore(path.join(app.getPath('userData'), 'notes-tree-view.json'));
-    await notesTreeViewStore.load(notesStore.list().map((note) => note.id));
-    notesWorkspaceApplyCoordinator = new NotesWorkspaceApplyCoordinator(
-      app.getPath('userData'),
-      notesStore,
-      notesTreeStore,
-      notesTreeViewStore,
-    );
-    await notesWorkspaceApplyCoordinator.recover();
-
     uiPreferencesStore = new UiPreferencesStore(path.join(app.getPath('userData'), 'ui-preferences.json'));
     await uiPreferencesStore.load();
 
@@ -3360,13 +2998,11 @@ app.whenReady()
       }
       broadcast('vault:changed', undefined);
     });
-    // A failed migration never prevents startup or removes the encrypted local keys.
+    // A failed server connection never prevents startup or removes the encrypted local keys.
     refreshStartupVault();
-    registerNotesServerIpc({ settings: notesServerSettings, deployment: notesDeployment, backend: remoteNotes, userData: app.getPath('userData'),
+    registerNotesServerIpc({ settings: notesServerSettings, deployment: notesDeployment, backend: remoteNotes,
       hosts: () => getStore().listHosts(),
       createHost: draft => mutateS3SharedData(() => createNotesServerHost(getStore(), privateKeyVault, draft)),
-      snapshot: () => ({ notes: notesStore!.list(), tombstones: notesStore!.exportTombstones(), tree: notesTreeStore!.snapshot() }),
-      backup: () => notesStore!.snapshotBytes(),
       freeze: async () => {
         const apply = await prepareRendererNotesPersistentApply();
         let reloaded = false;
@@ -3399,18 +3035,6 @@ app.whenReady()
     kubernetesRuntime = initializedKubernetesRuntime;
     await initializedKubernetesRuntime.init();
 
-    const notesDatabase = new NotesDatabaseSync({
-      userDataPath,
-      currentHash: () => runS3SharedDataMutation(async () => {
-        assertNotesWorkspaceSafe();
-        return hashNotesDatabaseState(localSharedNotes());
-      }),
-      capture: captureNotesDatabase,
-      inspect: async (bytes) => hashNotesDatabaseState(await decodeNotesDatabase(bytes)),
-      apply: async (bytes, expectedHash) => applyNotesDatabase(await decodeNotesDatabase(bytes), expectedHash),
-      importLegacy: applyNotesDatabase,
-    });
-    await notesDatabase.initialize();
     s3SyncRuntime = new S3SyncRuntime({
       onDiagnostic: (event) => {
         void runtimeLogWriter?.record('s3:diagnostic', 'S3 synchronization diagnostic', {
@@ -3420,15 +3044,8 @@ app.whenReady()
       userDataPath,
       appVersion: app.getVersion(),
       credentialProtector,
-      snapshotProvider: () => runS3SharedDataMutation(() => collectS3SharedAppDataUnlocked(false)),
-      snapshotApplier: (data, expected) => applyS3SharedAppData(data, expected, true),
-      notesDatabase,
-      notesDatabaseEnabled: () => !notesServerSettings?.enabled,
-      onNotesSyncGuardChanged: (state) => broadcast(IPC_CHANNELS.notesSyncGuardState, state),
-      freezeNotesForGuard: async () => {
-        const apply = await prepareRendererNotesPersistentApply();
-        return () => releaseRendererNotesPersistentApply(apply);
-      },
+      snapshotProvider: () => runS3SharedDataMutation(collectS3SharedAppDataUnlocked),
+      snapshotApplier: (data, expected) => applyS3SharedAppData(data, expected),
       onStateChanged: (state) => broadcast(IPC_CHANNELS.s3SyncState, state),
       onStartupStateChanged: (state) => broadcast(IPC_CHANNELS.startupS3SyncState, state),
     });

@@ -1058,7 +1058,6 @@ async function syncNow(): Promise<void> {
   setSaveFeedback();
   setBusy(true, 'sync');
   try {
-    await flushNotesPage();
     await renderSettingsWithAuthoritativeSyncKey(
       await window.settingsApi.saveS3SyncSettings(currentDraft()),
     );

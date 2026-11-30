@@ -1,14 +1,8 @@
-import { randomUUID } from 'node:crypto';
-import { promises as fs } from 'node:fs';
-import type { FileHandle } from 'node:fs/promises';
-import path from 'node:path';
-
 export const NOTES_TREE_SCHEMA_VERSION = 1 as const;
 export const NOTES_TREE_MAX_DEPTH = 32;
 export const NOTES_TREE_MAX_NODES = 10_000;
 
 const MAX_STORED_NODES = NOTES_TREE_MAX_NODES * 5;
-const MAX_TREE_FILE_BYTES = 4 * 1024 * 1024;
 const ORDER_STEP = 1_024;
 const MAX_NOTE_ID_CHARACTERS = 128;
 
@@ -23,7 +17,7 @@ export interface NotesTreeSnapshot {
   nodes: NotesTreeNode[];
 }
 
-/** Optional main-process persistence; tree validation and repair remain shared. */
+/** Persistence adapter; tree validation and repair remain shared. */
 export interface NotesTreeBackend {
   read(): Promise<unknown>;
   write(snapshot: NotesTreeSnapshot): Promise<void>;
@@ -317,26 +311,11 @@ function subtreeHeight(noteId: string, nodes: readonly NotesTreeNode[]): number 
   return visit(noteId);
 }
 
-async function syncDirectory(directory: string): Promise<void> {
-  let handle: FileHandle | undefined;
-  try {
-    handle = await fs.open(directory, 'r');
-    await handle.sync();
-  } catch {
-    // Directory handles cannot be flushed on every supported filesystem.
-  } finally {
-    await handle?.close().catch(() => undefined);
-  }
-}
-
 export class NotesTreeStore {
   private nodes: NotesTreeNode[] = [];
   private operationQueue: Promise<void> = Promise.resolve();
 
-  constructor(
-    private readonly filePath: string,
-    private readonly backend?: NotesTreeBackend,
-  ) {}
+  constructor(private readonly backend: NotesTreeBackend) {}
 
   load(activeNoteIds: readonly string[]): Promise<NotesTreeSnapshot> {
     const normalizedActiveIds = normalizeActiveNoteIds(activeNoteIds);
@@ -506,65 +485,11 @@ export class NotesTreeStore {
   }
 
   private async readSnapshot(): Promise<NotesTreeNode[]> {
-    if (this.backend) return parseSnapshot(await this.backend.read());
-    let metadata;
-    try {
-      metadata = await fs.lstat(this.filePath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw error;
-      throw new Error('Notes tree data could not be read.');
-    }
-    if (metadata.isSymbolicLink() || !metadata.isFile() || metadata.size > MAX_TREE_FILE_BYTES) {
-      throw new Error('Notes tree data is invalid.');
-    }
+    return parseSnapshot(await this.backend.read());
 
-    let handle: FileHandle | undefined;
-    try {
-      handle = await fs.open(this.filePath, 'r');
-      const opened = await handle.stat();
-      if (!opened.isFile()
-        || opened.size > MAX_TREE_FILE_BYTES
-        || (metadata.ino !== 0 && opened.ino !== 0 && metadata.ino !== opened.ino)
-        || metadata.dev !== opened.dev) {
-        throw new Error('Notes tree data is invalid.');
-      }
-      const contents = await handle.readFile();
-      if (contents.byteLength > MAX_TREE_FILE_BYTES) throw new Error('Notes tree data is invalid.');
-      let value: unknown;
-      try {
-        value = JSON.parse(contents.toString('utf8')) as unknown;
-      } catch {
-        throw new Error('Notes tree data is invalid.');
-      }
-      return parseSnapshot(value);
-    } finally {
-      await handle?.close().catch(() => undefined);
-    }
   }
 
   private async persist(nodes: readonly NotesTreeNode[]): Promise<void> {
-    if (this.backend) return this.backend.write(cloneSnapshot(nodes));
-    const directory = path.dirname(this.filePath);
-    const temporaryPath = `${this.filePath}.${process.pid}.${randomUUID()}.tmp`;
-    let handle: FileHandle | undefined;
-    try {
-      await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-      const directoryMetadata = await fs.lstat(directory);
-      if (directoryMetadata.isSymbolicLink() || !directoryMetadata.isDirectory()) {
-        throw new Error('Notes tree directory is invalid.');
-      }
-      handle = await fs.open(temporaryPath, 'wx', 0o600);
-      await handle.writeFile(JSON.stringify(cloneSnapshot(nodes), null, 2), 'utf8');
-      await handle.sync();
-      await handle.close();
-      handle = undefined;
-      await fs.rename(temporaryPath, this.filePath);
-      await fs.chmod(this.filePath, 0o600).catch(() => undefined);
-      await syncDirectory(directory);
-    } catch {
-      await handle?.close().catch(() => undefined);
-      await fs.unlink(temporaryPath).catch(() => undefined);
-      throw new Error('Notes tree data could not be saved.');
-    }
+    await this.backend.write(cloneSnapshot(nodes));
   }
 }

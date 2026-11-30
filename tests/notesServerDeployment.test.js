@@ -4,7 +4,7 @@ const { NotesServerDeployment } = require('../dist/main/notesServer/deployment')
 const { NotesServerConnection } = require('../dist/main/notesServer/connection');
 
 function settings(overrides = {}) {
-  return { enabled: true, identity: 'profile', instanceId: 'instance', endpoint: () => ({}), ...overrides };
+  return { setupComplete: true, identity: 'profile', instanceId: 'instance', endpoint: () => ({}), ...overrides };
 }
 
 test('API reuses SSH and config, discards failed sessions, and reconnects after cancellation', async t => {
@@ -63,6 +63,25 @@ test('automatic upgrades never downgrade or replace an unknown database', async 
     t.mock.method(deployment, 'deploy', async () => { assert.fail('Unexpected deployment'); });
     await deployment.health();
   }
+});
+
+test('automatic upgrades require completed setup and a persisted server identity', async t => {
+  for (const overrides of [{ setupComplete: false }, { instanceId: undefined }]) {
+    const deployment = new NotesServerDeployment(settings(overrides), '/unused', '0.3.91', false);
+    t.mock.method(deployment, 'api', async () => ({ version: '0.3.90', protocol: 1, instanceId: 'instance', revision: 12 }));
+    t.mock.method(deployment, 'deploy', async () => { assert.fail('Unexpected deployment before setup is complete'); });
+    assert.equal((await deployment.health()).version, '0.3.90');
+  }
+});
+
+test('automatic upgrade verification rejects a changed database identity', async t => {
+  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.91', false);
+  let upgraded = false;
+  t.mock.method(deployment, 'api', async () => upgraded
+    ? { version: '0.3.91', protocol: 1, instanceId: 'different', revision: 12 }
+    : { version: '0.3.90', protocol: 1, instanceId: 'instance', revision: 12 });
+  t.mock.method(deployment, 'deploy', async () => { upgraded = true; });
+  await assert.rejects(deployment.health(), /upgrade verification failed/);
 });
 
 test('failed automatic upgrades are attempted once per launch and cannot claim success', async t => {

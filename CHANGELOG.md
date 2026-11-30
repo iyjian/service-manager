@@ -2,6 +2,12 @@
 
 All notable changes to Service Manager are documented in this file. The newest releases are listed first.
 
+## [0.3.102] - 2026-11-28
+
+### Changed
+- Notes Server is now the sole Notes data source. Removed legacy local-database migration and whole-database S3 synchronization; legacy local files and cloud database objects are no longer read or imported.
+- Notes writes now use direct server operations with cached reads, durable offline drafts, conflict recovery, and interrupted-write replay. S3 synchronization now covers only Hosts and Proxy settings; Note images, attachments, and shares remain unchanged.
+
 ## [0.3.101] - 2026-11-28
 
 ### Fixed

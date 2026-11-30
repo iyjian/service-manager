@@ -24,7 +24,7 @@ function harness() {
   const save = deferred();
   const messages = [];
   const page = {
-    syncGuard: { editable: true }, creating: false, loaded: true, selectionVersion: 0,
+    serverConnected: true, creating: false, loaded: true, selectionVersion: 0,
     editVersions: new Map(), notes: [],
     ensureLoaded: () => load.promise,
     waitForEditorUploads: () => upload.promise,

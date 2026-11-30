@@ -19,7 +19,6 @@ import type {
   NoteImageUploadResult,
   NoteShareDurationHours,
   NoteShareView,
-  NotesTreeSnapshot,
   S3ConnectionTestDraft,
   S3CredentialValues,
   S3SyncResult,
@@ -40,28 +39,15 @@ import {
   assertS3SyncHeadMatchesManifestV4,
   createS3SyncHeadV4,
   createS3SyncEncryptionKey,
-  createServiceManagerNoteObjectV4,
-  createServiceManagerNotesTreeObjectV4,
   createServiceManagerSyncManifestV4,
-  createS3V4ObjectId,
-  hashS3V4NoteContent,
-  hashS3V4NotesTreeContent,
   getS3SyncEncryptionKeyId,
   normalizeS3SyncEncryptionKey,
-  parseS3V4ManifestData,
-  parseS3V4NotesTreePayload,
   testS3V4Connection,
-  type S3V4ManifestData,
-  type S3V4NoteReference,
-  type S3V4NotesTreePayload,
-  type S3V4NotesTreeReference,
-  type ServiceManagerSyncManifestV4,
 } from './s3SyncV4';
 import {
   mergeS3SharedAppData,
   parseS3SharedAppData,
   type S3SharedAppData,
-  type S3NoteTombstone,
 } from './s3DataMerge';
 import { NOTES_IMAGE_LIMITS, NotesImageS3Store } from '../notes/notesImageS3';
 import {
@@ -73,12 +59,7 @@ import {
   NotesAttachmentS3Store,
 } from '../notes/notesAttachmentS3';
 import { NotesShareS3Store } from '../notes/notesShareS3';
-import type { NotesDatabaseSync, LegacyNotesSource } from './notesDatabaseSync';
-import type { NotesDatabaseS3Options } from './notesDatabaseS3';
-import { NotesUploadSchedule } from './notesUploadSchedule';
 import { withS3Diagnostics, type S3DiagnosticReporter } from './s3Diagnostics';
-import type { NotesQuitState } from '../core/quitConfirmation';
-import type { NotesSyncGuardState } from '../../shared/types';
 
 const SETTINGS_SCHEMA_VERSION = 6;
 const DEFAULT_REGION = 'us-east-1';
@@ -109,51 +90,19 @@ export type S3SnapshotApplier = (
   expectedLocal?: S3SharedAppData,
 ) => Promise<boolean | void>;
 
-export type S3LocalChange =
-  | { kind: 'full' }
-  | {
-    kind: 'notes';
-    upsertIds?: readonly string[];
-    deleteIds?: readonly string[];
-    treeChanged?: boolean;
-  };
-
-export interface S3NotesIncrementalIntent {
-  upsertIds: string[];
-  deleteIds: string[];
-  includeTree: boolean;
-}
-
-export interface S3NotesIncrementalSnapshot {
-  notes: Note[];
-  tombstones: S3NoteTombstone[];
-  notesTree?: NotesTreeSnapshot;
-}
-
-export type S3NotesIncrementalProvider = (
-  intent: S3NotesIncrementalIntent,
-) => Promise<S3NotesIncrementalSnapshot>;
-
 export interface S3SyncRuntimeOptions {
   onDiagnostic?: S3DiagnosticReporter;
   userDataPath: string;
   appVersion: string;
   credentialProtector: S3CredentialProtector;
   snapshotProvider: S3SnapshotProvider;
-  notesIncrementalProvider?: S3NotesIncrementalProvider;
   snapshotApplier?: S3SnapshotApplier;
-  /** When present, snapshotProvider/applier handle hosts/proxy only. */
-  notesDatabase?: NotesDatabaseSync;
-  notesDatabaseEnabled?: () => boolean;
-  onNotesSyncGuardChanged?: (state: NotesSyncGuardState) => void;
-  freezeNotesForGuard?: () => Promise<() => void>;
   onStateChanged?: (state: S3SyncState) => void;
   onStartupStateChanged?: (state: StartupS3SyncState) => void;
   onDataApplied?: () => void;
   fetchImpl?: typeof fetch;
   now?: () => Date;
   createRevision?: () => string;
-  createObjectId?: () => string;
   createClientId?: () => string;
   createRandomBytes?: (size: number) => Buffer;
   timeoutMs?: number;
@@ -802,165 +751,8 @@ function isOfflineSyncError(error: unknown): boolean {
   return /request failed|timed out|sync failed \(5\d\d|temporar|network/i.test(message);
 }
 
-const S3_NOTE_TRANSFER_CONCURRENCY = 4;
-
-function cloneNoteValue(note: Note): Note {
-  return { ...note, tags: [...note.tags] };
-}
-
-function cloneNotesTreeValue(tree: NotesTreeSnapshot): NotesTreeSnapshot {
-  return {
-    schemaVersion: 1,
-    nodes: tree.nodes.map((node) => ({ ...node })),
-  };
-}
-
-function noteContentKey(id: string, contentHash: string): string {
-  return `${id}\u0000${contentHash}`;
-}
-
-function noteReferenceKey(reference: S3V4NoteReference): string {
-  return [
-    reference.id,
-    reference.objectId,
-    reference.sha256,
-    reference.contentHash,
-    reference.encryptionKeyId,
-  ].join('\u0000');
-}
-
-function notesTreeReferenceKey(reference: S3V4NotesTreeReference): string {
-  return [
-    reference.objectId,
-    reference.sha256,
-    reference.contentHash,
-    reference.encryptionKeyId,
-  ].join('\u0000');
-}
-
-function notesTreePayloadFromSnapshot(tree: NotesTreeSnapshot): S3V4NotesTreePayload {
-  const nodes = [...tree.nodes];
-  const root = nodes
-    .filter((node) => node.parentId === null)
-    .sort((left, right) => left.order - right.order || (left.noteId < right.noteId ? -1 : left.noteId > right.noteId ? 1 : 0))
-    .map((node) => node.noteId);
-  const sorted = nodes.sort((left, right) => left.noteId < right.noteId ? -1 : left.noteId > right.noteId ? 1 : 0);
-  return parseS3V4NotesTreePayload({
-    schemaVersion: 1,
-    root,
-    order: Object.fromEntries(sorted.map((node) => [node.noteId, node.order])),
-    parent: Object.fromEntries(sorted.map((node) => [node.noteId, node.parentId])),
-  });
-}
-
-function notesTreeSnapshotFromPayload(tree: S3V4NotesTreePayload): NotesTreeSnapshot {
-  const parsed = parseS3V4NotesTreePayload(tree);
-  return {
-    schemaVersion: 1,
-    nodes: Object.keys(parsed.order).map((noteId) => ({
-      noteId,
-      parentId: parsed.parent[noteId],
-      order: parsed.order[noteId],
-    })),
-  };
-}
-
-function compareStableIds(left: { id: string }, right: { id: string }): number {
-  if (left.id < right.id) return -1;
-  if (left.id > right.id) return 1;
-  return 0;
-}
-
-async function mapWithConcurrency<T, R>(
-  values: readonly T[],
-  concurrency: number,
-  operation: (value: T, index: number) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(values.length);
-  let nextIndex = 0;
-  let failed = false;
-  let firstError: unknown;
-  const workers = Array.from(
-    { length: Math.min(values.length, Math.max(1, concurrency)) },
-    async () => {
-      while (true) {
-        if (failed) return;
-        const index = nextIndex;
-        nextIndex += 1;
-        if (index >= values.length) return;
-        try {
-          results[index] = await operation(values[index], index);
-        } catch (error) {
-          if (!failed) {
-            failed = true;
-            firstError = error;
-          }
-          return;
-        }
-      }
-    },
-  );
-  await Promise.all(workers);
-  if (failed) throw firstError;
-  return results;
-}
-
-function sharedDataFromManifest(
-  data: S3V4ManifestData,
-  notes: Note[],
-  notesTree: NotesTreeSnapshot,
-): S3SharedAppData {
-  const parsed = parseS3SharedAppData({
-    schemaVersion: 2,
-    hosts: data.hosts,
-    notes: {
-      schemaVersion: 2,
-      notes: [...notes].sort(compareStableIds),
-      tombstones: [...data.notes.tombstones].sort(compareStableIds),
-      tree: notesTree,
-    },
-    proxy: data.proxy,
-  });
-  measureBoundedJsonBytes(parsed);
-  return parsed;
-}
-
-function manifestDataFromShared(
-  data: S3SharedAppData,
-  noteReferences: S3V4NoteReference[],
-  notesTreeReference: S3V4NotesTreeReference,
-): S3V4ManifestData {
-  return parseS3V4ManifestData({
-    schemaVersion: 4,
-    hosts: data.hosts,
-    notes: {
-      schemaVersion: 4,
-      items: [...noteReferences].sort(compareStableIds),
-      tombstones: [...data.notes.tombstones].sort(compareStableIds),
-      tree: notesTreeReference,
-    },
-    proxy: data.proxy,
-  });
-}
-
-function canonicalizeSharedNotes(data: S3SharedAppData): S3SharedAppData {
-  return parseS3SharedAppData({
-    ...data,
-    notes: {
-      ...data.notes,
-      notes: [...data.notes.notes].sort(compareStableIds),
-      tombstones: [...data.notes.tombstones].sort(compareStableIds),
-    },
-  });
-}
-
 function settingsOnlyData(data: { hosts: unknown; proxy: unknown }): S3SharedAppData {
-  return parseS3SharedAppData({
-    schemaVersion: 2,
-    hosts: data.hosts,
-    proxy: data.proxy,
-    notes: { schemaVersion: 2, notes: [], tombstones: [], tree: { schemaVersion: 1, nodes: [] } },
-  });
+  return parseS3SharedAppData({ schemaVersion: 2, hosts: data.hosts, proxy: data.proxy });
 }
 
 export class S3SyncRuntime {
@@ -969,7 +761,6 @@ export class S3SyncRuntime {
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => Date;
   private readonly createRevision: () => string;
-  private readonly createObjectId: () => string;
   private readonly createClientId: () => string;
   private readonly createRandomBytes: (size: number) => Buffer;
   private readonly timeoutMs: number;
@@ -989,128 +780,13 @@ export class S3SyncRuntime {
   >>();
   private activeNotesAttachmentTransfers = 0;
   private debounceTimer?: NodeJS.Timeout;
-  private databasePollTimer?: NodeJS.Timeout;
-  private settingsDebounceTimer?: NodeJS.Timeout;
+  private pollTimer?: NodeJS.Timeout;
   private dirtyGeneration = 0;
-  private pendingFullGeneration?: number;
-  private readonly pendingNoteUpserts = new Map<string, number>();
-  private readonly pendingNoteDeletes = new Map<string, number>();
-  private pendingNotesTreeGeneration?: number;
-  private baselineManifest?: ServiceManagerSyncManifestV4;
-  private baselineHeadEtag?: string;
-  private baselineEncryptionKeyId?: string;
-  private startupSyncComplete = false;
   private syncAgain = false;
-  private syncFullAgain = false;
   private autoStarted = false;
   private startupStatus: StartupS3SyncState['status'] = 'checking';
   private shuttingDown = false;
   private state: S3SyncState = { status: 'not-configured', pending: false };
-  private notesGuard: NotesSyncGuardState = { status: 'checking', editable: false };
-  private offlineNotesAllowed = false;
-  private manualDatabaseSync?: Promise<S3SyncResult>;
-  private notesCheckPromise?: Promise<NotesSyncGuardState>;
-  private readonly notesUploadSchedule = new NotesUploadSchedule();
-
-  private scheduleDatabaseUpload(): void {
-    const delay = this.notesUploadSchedule.delay(this.now().getTime());
-    if (delay !== undefined) this.scheduleSync(delay, true, false);
-  }
-
-  public async hasPendingNotesUpload(): Promise<boolean> {
-    const settings = await this.ensureSettings();
-    return Boolean(isConfigured(settings) && this.notesDatabase
-      && await this.notesDatabase.hasPendingChanges(settings));
-  }
-
-  public async uploadPendingNotes(waitForSync = false): Promise<void> {
-    if (waitForSync) {
-      if (this.manualDatabaseSync) await this.manualDatabaseSync;
-      if (this.syncPromise) await this.syncPromise;
-    }
-    if (!await this.hasPendingNotesUpload()) return;
-    if (!waitForSync && !this.notesUploadSchedule.canExpedite(this.now().getTime())) return;
-    // This is an upload opportunity, not permission to pull a newer cloud database.
-    if (this.syncPromise) await this.syncPromise;
-    if (await this.hasPendingNotesUpload()) await this.requestSync(false, true);
-  }
-
-  public async getNotesQuitState(): Promise<NotesQuitState> {
-    try {
-      const settings = await this.ensureSettings();
-      if (!isConfigured(settings) || !this.notesDatabase) return { status: 'not-configured', pending: false };
-      const pending = await this.hasPendingNotesUpload();
-      const guard = this.notesGuard.status;
-      if (guard === 'diverged' || guard === 'remote-updated' || guard === 'offline') return { status: guard, pending };
-      if (this.state.status === 'syncing') return { status: 'syncing', pending };
-      if (guard !== 'ready') return { status: 'unverified', pending };
-      return { status: pending ? 'pending' : 'synced', pending };
-    } catch { return { status: 'unverified', pending: true }; }
-  }
-
-  private setNotesGuard(status: NotesSyncGuardState['status']): NotesSyncGuardState {
-    if (status !== 'offline') this.offlineNotesAllowed = false;
-    this.notesGuard = { status, editable: status === 'ready' || status === 'not-configured'
-      || (status === 'offline' && this.offlineNotesAllowed) };
-    this.options.onNotesSyncGuardChanged?.({ ...this.notesGuard });
-    return { ...this.notesGuard };
-  }
-
-  public assertNotesEditable(): void {
-    if (this.notesDatabase && this.settings && isConfigured(this.settings) && !this.notesGuard.editable) {
-      throw new Error('Notes are read-only. Check the Notes sync warning before editing.');
-    }
-  }
-
-  private async publishNotesGuard(status: NotesSyncGuardState['status']): Promise<NotesSyncGuardState> {
-    if (!this.notesGuard.editable || status === this.notesGuard.status
-      || status === 'ready' || status === 'not-configured') return this.setNotesGuard(status);
-    const release = await this.options.freezeNotesForGuard?.();
-    try {
-      if (status === 'remote-updated' || status === 'diverged') {
-        const latest = await this.notesDatabase?.classifyObserved();
-        status = latest === 'remote-updated' || latest === 'diverged' ? latest : 'ready';
-      }
-      return this.setNotesGuard(status);
-    } finally { release?.(); }
-  }
-
-  public allowOfflineNotesEditing(): NotesSyncGuardState {
-    if (this.notesGuard.status !== 'offline') throw new Error('Offline editing is not available.');
-    this.offlineNotesAllowed = true;
-    return this.setNotesGuard('offline');
-  }
-
-  public checkNotesSync(): Promise<NotesSyncGuardState> {
-    if (this.notesCheckPromise) return this.notesCheckPromise;
-    const promise = this.enqueue(async () => {
-      if (this.shuttingDown) throw new Error('Notes database check was cancelled.');
-      const settings = await this.ensureSettings();
-      if (!isConfigured(settings) || !this.notesDatabase) return this.setNotesGuard('not-configured');
-      const controller = new AbortController();
-      this.activeAbortController = controller;
-      try {
-        const action = await this.notesDatabase.sync(this.databaseConnection(settings, controller.signal),
-          async () => undefined, 'check');
-        return await this.publishNotesGuard(action === 'remote-updated' || action === 'diverged' ? action : 'ready');
-      } catch {
-        if (this.shuttingDown) throw new Error('Notes database check was cancelled.');
-        return this.publishNotesGuard(this.notesGuard.status === 'diverged' || this.notesGuard.status === 'remote-updated'
-          ? this.notesGuard.status : 'offline');
-      } finally {
-        if (this.activeAbortController === controller) this.activeAbortController = undefined;
-      }
-    });
-    this.notesCheckPromise = promise;
-    void promise.finally(() => {
-      if (this.notesCheckPromise === promise) this.notesCheckPromise = undefined;
-    }).catch(() => undefined);
-    return promise;
-  }
-
-  private get notesDatabase(): NotesDatabaseSync | undefined {
-    return this.options.notesDatabaseEnabled?.() === false ? undefined : this.options.notesDatabase;
-  }
 
   public constructor(private readonly options: S3SyncRuntimeOptions) {
     this.settingsPath = path.join(options.userDataPath, 's3-sync.json');
@@ -1118,7 +794,6 @@ export class S3SyncRuntime {
     this.fetchImpl = withS3Diagnostics(options.fetchImpl ?? fetch, options.onDiagnostic);
     this.now = options.now ?? (() => new Date());
     this.createRevision = options.createRevision ?? randomUUID;
-    this.createObjectId = options.createObjectId ?? (() => createS3V4ObjectId());
     this.createClientId = options.createClientId ?? randomUUID;
     this.createRandomBytes = options.createRandomBytes ?? randomBytes;
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
@@ -1147,34 +822,25 @@ export class S3SyncRuntime {
   public async startAutoSync(): Promise<void> {
     if (this.shuttingDown || this.autoStarted) return;
     this.autoStarted = true;
-    if (this.options.notesDatabase) {
-      this.databasePollTimer = setInterval(() => {
-        if (!this.shuttingDown && this.settings && isConfigured(this.settings)) {
-          void this.enqueue(() => this.performSync(true, false, Boolean(this.notesDatabase), true)).catch(() => undefined);
-          // Notes health is checked separately; its failure must not fail settings reconciliation.
-          if (this.notesDatabase) void this.checkNotesSync().catch(() => undefined);
-        }
-      }, 60_000);
-      this.databasePollTimer.unref?.();
-    }
+    this.pollTimer = setInterval(() => {
+      if (!this.shuttingDown && this.settings && isConfigured(this.settings)) {
+        void this.requestSync(false).catch(() => undefined);
+      }
+    }, 60_000);
+    this.pollTimer.unref?.();
     const settings = await this.ensureSettings();
     if (this.shuttingDown || !isConfigured(settings)) {
       this.updateStartupStatus('ready');
       return;
     }
     this.updateStartupStatus('syncing');
-    try {
-      await this.requestSync(false, true);
-    } finally {
-      this.updateStartupStatus('ready');
-    }
+    try { await this.requestSync(false); }
+    finally { this.updateStartupStatus('ready'); }
   }
 
-  public markLocalChange(change: S3LocalChange = { kind: 'full' }): void {
+  public markLocalChange(): void {
     if (this.shuttingDown) return;
-    if (this.notesDatabase) this.notesUploadSchedule.changed(this.now().getTime());
     this.dirtyGeneration += 1;
-    this.recordLocalChange(change, this.dirtyGeneration);
     const pendingSince = this.state.pendingSince ?? this.now().toISOString();
     void this.enqueueSettingsMutation(async () => {
       const settings = await this.ensureSettings();
@@ -1207,22 +873,8 @@ export class S3SyncRuntime {
         } : {}),
       });
       return true;
-    }).then((configured) => {
-      if (configured) {
-        if (this.options.notesDatabase) {
-          this.scheduleDatabaseUpload();
-          if (change.kind === 'full' && !this.shuttingDown) {
-            // Preserve the existing settings cadence without publishing pending Notes early.
-            if (this.settingsDebounceTimer) clearTimeout(this.settingsDebounceTimer);
-            this.settingsDebounceTimer = setTimeout(() => {
-              this.settingsDebounceTimer = undefined;
-              if (!this.shuttingDown) void this.enqueue(() => this.performSync(true, false, Boolean(this.notesDatabase), true)).catch(() => undefined);
-            }, 5_000);
-            this.settingsDebounceTimer.unref?.();
-          }
-        }
-        else this.scheduleSync(AUTO_SYNC_DEBOUNCE_MS, true, false);
-      }
+    }).then(configured => {
+      if (configured) this.scheduleSync(AUTO_SYNC_DEBOUNCE_MS, true);
     }).catch(() => undefined);
   }
 
@@ -1246,7 +898,6 @@ export class S3SyncRuntime {
     return this.enqueue(async () => {
       if (this.shuttingDown) throw new Error('S3 sync is shutting down.');
       const draft = validateS3SyncSettingsDraft(value);
-      const release = this.notesGuard.editable ? await this.options.freezeNotesForGuard?.() : undefined;
       return this.enqueueSettingsMutation(async () => {
         const current = await this.ensureSettings();
         let encryptedAccessKeyId = current.encryptedAccessKeyId;
@@ -1362,9 +1013,7 @@ export class S3SyncRuntime {
         };
         await this.persist(next);
         this.settings = next;
-        if (this.notesDatabase) this.setNotesGuard(configured ? 'checking' : 'not-configured');
-        this.clearIncrementalBaseline();
-        this.pendingFullGeneration = this.dirtyGeneration;
+        this.dirtyGeneration += 1;
         if (isConfigured(next)) {
           this.updateState({
             status: 'pending',
@@ -1373,12 +1022,12 @@ export class S3SyncRuntime {
             ...(next.lastSyncedAt ? { lastSyncedAt: next.lastSyncedAt } : {}),
             ...(next.lastRevision ? { lastRevision: next.lastRevision } : {}),
           });
-          this.scheduleSync(0, true, true);
+          this.scheduleSync(0, true);
         } else {
           this.updateState({ status: 'not-configured', pending: false });
         }
         return settingsView(next, this.state);
-      }).finally(() => release?.());
+      });
     });
   }
 
@@ -1406,14 +1055,7 @@ export class S3SyncRuntime {
   }
 
   public syncAllDataToS3(): Promise<S3SyncResult> {
-    if (!this.notesDatabase) return this.requestSync(true, true);
-    if (this.manualDatabaseSync) return this.manualDatabaseSync;
-    const promise = this.enqueue(() => this.performSync(true, true));
-    this.manualDatabaseSync = promise;
-    void promise.finally(() => {
-      if (this.manualDatabaseSync === promise) this.manualDatabaseSync = undefined;
-    }).catch(() => undefined);
-    return promise;
+    return this.requestSync(true);
   }
 
   public listNoteShares(noteId: string): Promise<NoteShareView[]> {
@@ -1585,8 +1227,7 @@ export class S3SyncRuntime {
 
   public async shutdown(): Promise<void> {
     this.shuttingDown = true;
-    if (this.databasePollTimer) clearInterval(this.databasePollTimer);
-    if (this.settingsDebounceTimer) clearTimeout(this.settingsDebounceTimer);
+    if (this.pollTimer) clearInterval(this.pollTimer);
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = undefined;
     this.activeAbortController?.abort();
@@ -1854,100 +1495,29 @@ export class S3SyncRuntime {
     });
   }
 
-  private recordLocalChange(change: S3LocalChange, generation: number): void {
-    if (change.kind === 'full' || !this.options.notesIncrementalProvider) {
-      this.pendingFullGeneration = generation;
-      return;
-    }
-    for (const id of change.upsertIds ?? []) {
-      this.pendingNoteDeletes.delete(id);
-      this.pendingNoteUpserts.set(id, generation);
-    }
-    for (const id of change.deleteIds ?? []) {
-      this.pendingNoteUpserts.delete(id);
-      this.pendingNoteDeletes.set(id, generation);
-    }
-    if (change.treeChanged) this.pendingNotesTreeGeneration = generation;
-  }
-
-  private pendingNotesIntent(maximumGeneration: number): S3NotesIncrementalIntent | undefined {
-    const upsertIds = [...this.pendingNoteUpserts]
-      .filter(([, generation]) => generation <= maximumGeneration)
-      .map(([id]) => id)
-      .sort();
-    const deleteIds = [...this.pendingNoteDeletes]
-      .filter(([, generation]) => generation <= maximumGeneration)
-      .map(([id]) => id)
-      .sort();
-    const includeTree = this.pendingNotesTreeGeneration !== undefined
-      && this.pendingNotesTreeGeneration <= maximumGeneration;
-    return upsertIds.length > 0 || deleteIds.length > 0 || includeTree
-      ? { upsertIds, deleteIds, includeTree }
-      : undefined;
-  }
-
-  private clearLocalChangesThrough(maximumGeneration: number): void {
-    if (this.pendingFullGeneration !== undefined
-      && this.pendingFullGeneration <= maximumGeneration) {
-      this.pendingFullGeneration = undefined;
-    }
-    for (const [id, generation] of this.pendingNoteUpserts) {
-      if (generation <= maximumGeneration) this.pendingNoteUpserts.delete(id);
-    }
-    for (const [id, generation] of this.pendingNoteDeletes) {
-      if (generation <= maximumGeneration) this.pendingNoteDeletes.delete(id);
-    }
-    if (this.pendingNotesTreeGeneration !== undefined
-      && this.pendingNotesTreeGeneration <= maximumGeneration) {
-      this.pendingNotesTreeGeneration = undefined;
-    }
-  }
-
-  private clearIncrementalBaseline(): void {
-    this.baselineManifest = undefined;
-    this.baselineHeadEtag = undefined;
-    this.baselineEncryptionKeyId = undefined;
-    this.startupSyncComplete = false;
-  }
-
-  private updateIncrementalBaseline(
-    manifest: ServiceManagerSyncManifestV4,
-    headEtag: string | undefined,
-    encryptionKeyId: string,
-  ): void {
-    this.baselineManifest = manifest;
-    this.baselineHeadEtag = headEtag;
-    this.baselineEncryptionKeyId = encryptionKeyId;
-    this.startupSyncComplete = true;
-  }
-
-  private scheduleSync(delayMs: number, requireRerun: boolean, forceFull: boolean): void {
+  private scheduleSync(delayMs: number, requireRerun: boolean): void {
     if (this.shuttingDown) return;
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = undefined;
-      void this.requestSync(requireRerun, forceFull).catch(() => undefined);
+      void this.requestSync(requireRerun).catch(() => undefined);
     }, Math.max(0, delayMs));
     this.debounceTimer.unref?.();
   }
 
-  private requestSync(requireRerun: boolean, forceFull: boolean): Promise<S3SyncResult> {
+  private requestSync(requireRerun: boolean): Promise<S3SyncResult> {
     if (this.shuttingDown) return Promise.reject(new Error('S3 sync was cancelled.'));
     if (this.syncPromise) {
       if (requireRerun) this.syncAgain = true;
-      if (forceFull) this.syncFullAgain = true;
       return this.syncPromise;
     }
-    const promise = this.enqueue(() => this.performSync(forceFull));
+    const promise = this.enqueue(() => this.performSync());
     this.syncPromise = promise;
     void promise.finally(() => {
       if (this.syncPromise === promise) this.syncPromise = undefined;
       if (this.syncAgain && !this.shuttingDown) {
-        const rerunFull = this.syncFullAgain;
         this.syncAgain = false;
-        this.syncFullAgain = false;
-        if (this.notesDatabase) this.scheduleDatabaseUpload();
-        else this.scheduleSync(0, false, rerunFull);
+        this.scheduleSync(0, false);
       }
     }).catch(() => undefined);
     return promise;
@@ -2120,7 +1690,7 @@ export class S3SyncRuntime {
     } catch {
       throw new Error('Unable to prepare the S3 snapshot.');
     }
-    return canonicalizeSharedNotes(parseS3SharedAppData(data));
+    return parseS3SharedAppData(data);
   }
 
   private async applyData(
@@ -2164,12 +1734,7 @@ export class S3SyncRuntime {
         encryptedPreviousSyncEncryptionKey: _previousKey,
         ...retained
       } = current;
-      const next: PersistedS3SyncSettings = {
-        ...retained,
-        ...(this.options.notesDatabase && current.encryptedPreviousSyncEncryptionKey
-          ? { encryptedPreviousSyncEncryptionKey: current.encryptedPreviousSyncEncryptionKey } : {}),
-        lastSyncedAt: syncedAt, lastRevision: revision,
-      };
+      const next: PersistedS3SyncSettings = { ...retained, lastSyncedAt: syncedAt, lastRevision: revision };
       await this.persist(next);
       this.settings = next;
       return { settings: next, syncedAt };
@@ -2212,574 +1777,11 @@ export class S3SyncRuntime {
     }
   }
 
-  private async materializeManifest(
-    objectStore: S3V4ObjectStore,
-    manifest: ServiceManagerSyncManifestV4,
-    manifestEncryptionKeyId: string,
-    knownNotes: Map<string, Note>,
-    objectCache: Map<string, Note>,
-    knownTrees: Map<string, NotesTreeSnapshot>,
-    treeObjectCache: Map<string, NotesTreeSnapshot>,
-    onItemProcessed?: () => void,
-  ): Promise<S3SharedAppData> {
-    if (manifest.data.notes.items.some((reference) =>
-      reference.encryptionKeyId !== manifestEncryptionKeyId
-    )) {
-      throw new Error('The S3 manifest mixes Note objects encrypted with a different key.');
-    }
-    if (manifest.data.notes.tree.encryptionKeyId !== manifestEncryptionKeyId) {
-      throw new Error('The S3 manifest references a Notes tree encrypted with a different key.');
-    }
-    const treeReference = manifest.data.notes.tree;
-    let notesTree = knownTrees.get(treeReference.contentHash);
-    if (notesTree) {
-      notesTree = cloneNotesTreeValue(notesTree);
-    } else {
-      const referenceKey = notesTreeReferenceKey(treeReference);
-      notesTree = treeObjectCache.get(referenceKey);
-      if (notesTree) {
-        notesTree = cloneNotesTreeValue(notesTree);
-      } else {
-        const result = await objectStore.getNotesTree(treeReference);
-        if (result.status === 'missing') {
-          throw new Error('The S3 sync manifest points to a missing Notes tree object.');
-        }
-        notesTree = notesTreeSnapshotFromPayload(result.object.tree);
-        treeObjectCache.set(referenceKey, cloneNotesTreeValue(notesTree));
-      }
-      knownTrees.set(treeReference.contentHash, cloneNotesTreeValue(notesTree));
-    }
-
-    const dataWithoutActiveNotes = sharedDataFromManifest(manifest.data, [], {
-      schemaVersion: 1,
-      nodes: [],
-    });
-    let materializedSnapshotBytes = measureBoundedJsonBytes(dataWithoutActiveNotes)
-      + Buffer.byteLength(JSON.stringify(notesTree), 'utf8');
-    if (materializedSnapshotBytes > MAX_SNAPSHOT_BYTES) {
-      throw new Error('The application data snapshot is too large to sync.');
-    }
-    onItemProcessed?.();
-    let materializedNoteCount = 0;
-    const retain = (note: Note): Note => {
-      materializedSnapshotBytes += Buffer.byteLength(JSON.stringify(note), 'utf8')
-        + (materializedNoteCount > 0 ? 1 : 0);
-      materializedNoteCount += 1;
-      if (materializedSnapshotBytes > MAX_SNAPSHOT_BYTES) {
-        throw new Error('The application data snapshot is too large to sync.');
-      }
-      return cloneNoteValue(note);
-    };
-    const retainAndReport = (note: Note): Note => {
-      const retained = retain(note);
-      onItemProcessed?.();
-      return retained;
-    };
-    const notes = await mapWithConcurrency(
-      manifest.data.notes.items,
-      S3_NOTE_TRANSFER_CONCURRENCY,
-      async (reference) => {
-        const key = noteContentKey(reference.id, reference.contentHash);
-        const known = knownNotes.get(key);
-        if (known) return retainAndReport(known);
-
-        const referenceKey = noteReferenceKey(reference);
-        const cached = objectCache.get(referenceKey);
-        if (cached) {
-          knownNotes.set(key, cloneNoteValue(cached));
-          return retainAndReport(cached);
-        }
-
-        const result = await objectStore.getNote(reference);
-        if (result.status === 'missing') {
-          throw new Error('The S3 sync manifest points to a missing Note object.');
-        }
-        const note = cloneNoteValue(result.object.note);
-        objectCache.set(referenceKey, note);
-        knownNotes.set(key, note);
-        return retainAndReport(note);
-      },
-    );
-    return sharedDataFromManifest(manifest.data, notes, notesTree);
-  }
-
-  private async publishRevision(
-    objectStore: S3V4ObjectStore,
-    settings: PersistedS3SyncSettings,
-    data: S3SharedAppData,
-    parentRevision: string | undefined,
-    expectedHeadEtag: string | undefined,
-    reusableReferences: readonly S3V4NoteReference[],
-    reusableTreeReferences: readonly S3V4NotesTreeReference[],
-    reportProgress: S3SyncProgressReporter,
-  ): Promise<
-    | {
-      status: 'conflict';
-      noteReferences: S3V4NoteReference[];
-      notesTreeReference: S3V4NotesTreeReference;
-    }
-    | {
-      status: 'written';
-      manifest: ServiceManagerSyncManifestV4;
-      byteLength: number;
-      etag?: string;
-    }
-  > {
-    measureBoundedJsonBytes(data);
-    const currentEncryptionKeyId = getS3SyncEncryptionKeyId(this.syncEncryptionKey(settings) as string);
-    const reusable = new Map<string, S3V4NoteReference>();
-    for (const reference of reusableReferences) {
-      if (reference.encryptionKeyId === currentEncryptionKeyId) {
-        reusable.set(noteContentKey(reference.id, reference.contentHash), { ...reference });
-      }
-    }
-    const reusableTrees = new Map<string, S3V4NotesTreeReference>();
-    for (const reference of reusableTreeReferences) {
-      if (reference.encryptionKeyId === currentEncryptionKeyId) {
-        reusableTrees.set(reference.contentHash, { ...reference });
-      }
-    }
-
-    const revision = normalizedRevision(this.createRevision());
-    const createdAt = this.now().toISOString();
-    const plannedNotes: Array<
-      | { note: Note; contentHash: string; reference: S3V4NoteReference }
-      | {
-        note: Note;
-        contentHash: string;
-        object: ReturnType<typeof createServiceManagerNoteObjectV4>;
-      }
-    > = data.notes.notes.map((note) => {
-      const contentHash = hashS3V4NoteContent(note);
-      const existing = reusable.get(noteContentKey(note.id, contentHash));
-      if (existing) return { note, contentHash, reference: { ...existing } };
-      return {
-        note,
-        contentHash,
-        object: createServiceManagerNoteObjectV4(note, this.createObjectId()),
-      };
-    });
-    const notesTreePayload = notesTreePayloadFromSnapshot(data.notes.tree);
-    const notesTreeContentHash = hashS3V4NotesTreeContent(notesTreePayload);
-    const existingTreeReference = reusableTrees.get(notesTreeContentHash);
-    const plannedNotesTree:
-      | { kind: 'reference'; reference: S3V4NotesTreeReference }
-      | { kind: 'object'; object: ReturnType<typeof createServiceManagerNotesTreeObjectV4> }
-      = existingTreeReference
-        ? { kind: 'reference', reference: { ...existingTreeReference } }
-        : {
-          kind: 'object',
-          object: createServiceManagerNotesTreeObjectV4(notesTreePayload, this.createObjectId()),
-        };
-
-    // Validate every local Note, generated identity, revision, and the complete
-    // manifest shape before the first immutable object is uploaded. The digest
-    // placeholder has the same fixed width as the encrypted object digest.
-    const placeholderReferences = plannedNotes.map((planned): S3V4NoteReference => (
-      'reference' in planned
-        ? { ...planned.reference }
-        : {
-          id: planned.note.id,
-          objectId: planned.object.objectId,
-          sha256: '0'.repeat(64),
-          contentHash: planned.contentHash,
-          encryptionKeyId: currentEncryptionKeyId,
-        }
-    ));
-    const placeholderTreeReference: S3V4NotesTreeReference = plannedNotesTree.kind === 'reference'
-      ? { ...plannedNotesTree.reference }
-      : {
-        objectId: plannedNotesTree.object.objectId,
-        sha256: '0'.repeat(64),
-        contentHash: notesTreeContentHash,
-        encryptionKeyId: currentEncryptionKeyId,
-      };
-    createServiceManagerSyncManifestV4(
-      manifestDataFromShared(data, placeholderReferences, placeholderTreeReference),
-      {
-        appVersion: this.options.appVersion,
-        revision,
-        ...(parentRevision ? { parentRevision } : {}),
-        clientId: settings.clientId,
-        createdAt,
-      },
-    );
-
-    const totalWrites = plannedNotes.reduce(
-      (total, planned) => total + ('reference' in planned ? 0 : 1),
-      plannedNotesTree.kind === 'object' ? 3 : 2,
-    );
-    let completedWrites = 0;
-    const reportCompletedWrite = (): void => {
-      completedWrites += 1;
-      reportProgress('uploading', completedWrites, totalWrites);
-    };
-    reportProgress('uploading', 0, totalWrites);
-
-    let byteLength = 0;
-    const noteReferences = await mapWithConcurrency(
-      plannedNotes,
-      S3_NOTE_TRANSFER_CONCURRENCY,
-      async (planned) => {
-        if ('reference' in planned) return { ...planned.reference };
-
-        for (let attempt = 0; attempt < MAX_RECONCILE_ATTEMPTS; attempt += 1) {
-          const object = attempt === 0
-            ? planned.object
-            : createServiceManagerNoteObjectV4(planned.note, this.createObjectId());
-          const written = await objectStore.putNote(object);
-          if (written.status === 'conflict') continue;
-          byteLength += written.byteLength;
-          reportCompletedWrite();
-          return { ...written.reference };
-        }
-        throw new Error('A unique S3 Note object could not be created. Try again.');
-      },
-    );
-
-    let notesTreeReference: S3V4NotesTreeReference;
-    if (plannedNotesTree.kind === 'reference') {
-      notesTreeReference = { ...plannedNotesTree.reference };
-    } else {
-      let writtenReference: S3V4NotesTreeReference | undefined;
-      for (let attempt = 0; attempt < MAX_RECONCILE_ATTEMPTS; attempt += 1) {
-        const object = attempt === 0
-          ? plannedNotesTree.object
-          : createServiceManagerNotesTreeObjectV4(notesTreePayload, this.createObjectId());
-        const writtenTree = await objectStore.putNotesTree(object);
-        if (writtenTree.status === 'conflict') continue;
-        byteLength += writtenTree.byteLength;
-        writtenReference = { ...writtenTree.reference };
-        break;
-      }
-      if (!writtenReference) throw new Error('A unique S3 Notes tree object could not be created. Try again.');
-      notesTreeReference = writtenReference;
-      reportCompletedWrite();
-    }
-
-    const manifest = createServiceManagerSyncManifestV4(
-      manifestDataFromShared(data, noteReferences, notesTreeReference),
-      {
-        appVersion: this.options.appVersion,
-        revision,
-        ...(parentRevision ? { parentRevision } : {}),
-        clientId: settings.clientId,
-        createdAt,
-      },
-    );
-    const written = await objectStore.putManifest(manifest);
-    if (written.status === 'conflict') {
-      return { status: 'conflict', noteReferences, notesTreeReference };
-    }
-    byteLength += written.byteLength;
-    reportCompletedWrite();
-    const head = createS3SyncHeadV4(
-      manifest,
-      written.manifestSha256,
-      currentEncryptionKeyId,
-    );
-    const headResult = await objectStore.putHead(head, expectedHeadEtag);
-    if (headResult.status === 'conflict') {
-      return { status: 'conflict', noteReferences, notesTreeReference };
-    }
-    reportCompletedWrite();
-    return {
-      status: 'written',
-      manifest,
-      byteLength,
-      ...(headResult.etag ? { etag: headResult.etag } : {}),
-    };
-  }
-
-  private async publishIncrementalNotes(
-    settings: PersistedS3SyncSettings,
-    intent: S3NotesIncrementalIntent,
-    expectedGeneration: number,
-    signal: AbortSignal,
-    reportProgress: S3SyncProgressReporter,
-  ): Promise<{ status: 'conflict' } | { status: 'written'; result: S3SyncResult }> {
-    const provider = this.options.notesIncrementalProvider;
-    const baseline = this.baselineManifest;
-    const expectedHeadEtag = this.baselineHeadEtag;
-    const syncEncryptionKey = this.syncEncryptionKey(settings) as string;
-    const currentEncryptionKeyId = getS3SyncEncryptionKeyId(syncEncryptionKey);
-    if (!provider
-      || !baseline
-      || !expectedHeadEtag
-      || this.baselineEncryptionKeyId !== currentEncryptionKeyId
-      || settings.encryptedPreviousSyncEncryptionKey) {
-      return { status: 'conflict' };
-    }
-
-    reportProgress('reading-local');
-    let snapshot: S3NotesIncrementalSnapshot;
-    try {
-      snapshot = await provider(intent);
-    } catch {
-      throw new Error('Unable to prepare the changed Notes for S3 sync.');
-    }
-    if (this.dirtyGeneration !== expectedGeneration) return { status: 'conflict' };
-    const requestedIds = new Set([...intent.upsertIds, ...intent.deleteIds]);
-    const requestedUpserts = new Set(intent.upsertIds);
-    const requestedDeletes = new Set(intent.deleteIds);
-    const changedIds = new Set<string>();
-    const notes: Note[] = [];
-    for (const candidate of snapshot.notes) {
-      const note = cloneNoteValue(candidate);
-      hashS3V4NoteContent(note);
-      if (!requestedUpserts.has(note.id) || changedIds.has(note.id)) {
-        throw new Error('The changed Notes snapshot is invalid.');
-      }
-      changedIds.add(note.id);
-      notes.push(note);
-    }
-    const tombstones: S3NoteTombstone[] = [];
-    for (const candidate of snapshot.tombstones) {
-      if (!requestedDeletes.has(candidate.id) || changedIds.has(candidate.id)) {
-        throw new Error('The changed Notes snapshot is invalid.');
-      }
-      changedIds.add(candidate.id);
-      tombstones.push({ id: candidate.id, deletedAt: candidate.deletedAt });
-    }
-    if (changedIds.size !== requestedIds.size) {
-      throw new Error('The changed Notes snapshot is incomplete.');
-    }
-    if (intent.includeTree !== Boolean(snapshot.notesTree)) {
-      throw new Error('The changed Notes tree snapshot is invalid.');
-    }
-
-    const { accessKeyId, secretAccessKey } = this.credentials(settings);
-    const objectStore = new S3V4ObjectStore({
-      endpoint: settings.endpoint,
-      bucket: settings.bucket,
-      region: settings.region,
-      accessKeyId,
-      secretAccessKey,
-      syncEncryptionKey,
-      fetchImpl: this.fetchImpl,
-      now: this.now,
-      createRandomBytes: this.createRandomBytes,
-      timeoutMs: this.timeoutMs,
-      signal,
-    });
-    const references = new Map(
-      baseline.data.notes.items.map((reference) => [reference.id, { ...reference }]),
-    );
-    const nextTombstones = new Map(
-      baseline.data.notes.tombstones.map((tombstone) => [tombstone.id, { ...tombstone }]),
-    );
-    const usedObjectIds = new Set([
-      ...baseline.data.notes.items.map((reference) => reference.objectId),
-      baseline.data.notes.tree.objectId,
-    ]);
-    const nextObjectId = (): string => {
-      for (let attempt = 0; attempt < MAX_RECONCILE_ATTEMPTS; attempt += 1) {
-        const objectId = this.createObjectId();
-        if (!usedObjectIds.has(objectId)) {
-          usedObjectIds.add(objectId);
-          return objectId;
-        }
-      }
-      throw new Error('A unique S3 object identity could not be created. Try again.');
-    };
-    const plannedNotes: Array<
-      | { kind: 'reference'; note: Note; reference: S3V4NoteReference }
-      | {
-        kind: 'object';
-        note: Note;
-        contentHash: string;
-        object: ReturnType<typeof createServiceManagerNoteObjectV4>;
-      }
-    > = [];
-    for (const note of notes) {
-      const contentHash = hashS3V4NoteContent(note);
-      const existing = references.get(note.id);
-      if (existing?.contentHash === contentHash
-        && existing.encryptionKeyId === currentEncryptionKeyId) {
-        plannedNotes.push({ kind: 'reference', note, reference: existing });
-      } else {
-        plannedNotes.push({
-          kind: 'object',
-          note,
-          contentHash,
-          object: createServiceManagerNoteObjectV4(note, nextObjectId()),
-        });
-      }
-      nextTombstones.delete(note.id);
-    }
-    for (const tombstone of tombstones) {
-      references.delete(tombstone.id);
-      nextTombstones.set(tombstone.id, { ...tombstone });
-    }
-
-    let plannedTree:
-      | { kind: 'reference'; reference: S3V4NotesTreeReference }
-      | {
-        kind: 'object';
-        payload: S3V4NotesTreePayload;
-        contentHash: string;
-        object: ReturnType<typeof createServiceManagerNotesTreeObjectV4>;
-      } = { kind: 'reference', reference: { ...baseline.data.notes.tree } };
-    if (snapshot.notesTree) {
-      const payload = notesTreePayloadFromSnapshot(snapshot.notesTree);
-      const contentHash = hashS3V4NotesTreeContent(payload);
-      if (contentHash !== baseline.data.notes.tree.contentHash
-        || baseline.data.notes.tree.encryptionKeyId !== currentEncryptionKeyId) {
-        plannedTree = {
-          kind: 'object',
-          payload,
-          contentHash,
-          object: createServiceManagerNotesTreeObjectV4(payload, nextObjectId()),
-        };
-      }
-    }
-
-    for (const planned of plannedNotes) {
-      references.set(planned.note.id, planned.kind === 'reference'
-        ? { ...planned.reference }
-        : {
-          id: planned.note.id,
-          objectId: planned.object.objectId,
-          sha256: '0'.repeat(64),
-          contentHash: planned.contentHash,
-          encryptionKeyId: currentEncryptionKeyId,
-        });
-    }
-    const placeholderTreeReference: S3V4NotesTreeReference = plannedTree.kind === 'reference'
-      ? { ...plannedTree.reference }
-      : {
-        objectId: plannedTree.object.objectId,
-        sha256: '0'.repeat(64),
-        contentHash: plannedTree.contentHash,
-        encryptionKeyId: currentEncryptionKeyId,
-      };
-    const placeholderData = parseS3V4ManifestData({
-      schemaVersion: 4,
-      hosts: baseline.data.hosts,
-      notes: {
-        schemaVersion: 4,
-        items: [...references.values()].sort(compareStableIds),
-        tombstones: [...nextTombstones.values()].sort(compareStableIds),
-        tree: placeholderTreeReference,
-      },
-      proxy: baseline.data.proxy,
-    });
-    if (isDeepStrictEqual(placeholderData, baseline.data)) {
-      reportProgress('finishing');
-      const committed = await this.commitSuccessfulRevision(settings, baseline.revision);
-      return {
-        status: 'written',
-        result: {
-          action: 'up-to-date',
-          syncedAt: committed.syncedAt,
-          revision: baseline.revision,
-        },
-      };
-    }
-
-    const noteObjects = plannedNotes.filter((planned): planned is Extract<
-      (typeof plannedNotes)[number],
-      { kind: 'object' }
-    > => planned.kind === 'object');
-    const totalWrites = noteObjects.length + (plannedTree.kind === 'object' ? 1 : 0) + 2;
-    let completedWrites = 0;
-    const reportCompletedWrite = (): void => {
-      completedWrites += 1;
-      reportProgress('uploading', completedWrites, totalWrites);
-    };
-    reportProgress('uploading', 0, totalWrites);
-    let byteLength = 0;
-    const writtenReferences = await mapWithConcurrency(
-      noteObjects,
-      S3_NOTE_TRANSFER_CONCURRENCY,
-      async (planned) => {
-        for (let attempt = 0; attempt < MAX_RECONCILE_ATTEMPTS; attempt += 1) {
-          const object = attempt === 0
-            ? planned.object
-            : createServiceManagerNoteObjectV4(planned.note, nextObjectId());
-          const written = await objectStore.putNote(object);
-          if (written.status === 'conflict') continue;
-          byteLength += written.byteLength;
-          reportCompletedWrite();
-          return { ...written.reference };
-        }
-        throw new Error('A unique S3 Note object could not be created. Try again.');
-      },
-    );
-    for (const reference of writtenReferences) references.set(reference.id, reference);
-
-    let notesTreeReference = plannedTree.kind === 'reference'
-      ? { ...plannedTree.reference }
-      : undefined;
-    if (plannedTree.kind === 'object') {
-      for (let attempt = 0; attempt < MAX_RECONCILE_ATTEMPTS; attempt += 1) {
-        const object = attempt === 0
-          ? plannedTree.object
-          : createServiceManagerNotesTreeObjectV4(plannedTree.payload, nextObjectId());
-        const written = await objectStore.putNotesTree(object);
-        if (written.status === 'conflict') continue;
-        byteLength += written.byteLength;
-        notesTreeReference = { ...written.reference };
-        reportCompletedWrite();
-        break;
-      }
-      if (!notesTreeReference) throw new Error('A unique S3 Notes tree object could not be created. Try again.');
-    }
-
-    const revision = normalizedRevision(this.createRevision());
-    const manifest = createServiceManagerSyncManifestV4(
-      parseS3V4ManifestData({
-        schemaVersion: 4,
-        hosts: baseline.data.hosts,
-        notes: {
-          schemaVersion: 4,
-          items: [...references.values()].sort(compareStableIds),
-          tombstones: [...nextTombstones.values()].sort(compareStableIds),
-          tree: notesTreeReference,
-        },
-        proxy: baseline.data.proxy,
-      }),
-      {
-        appVersion: this.options.appVersion,
-        revision,
-        parentRevision: baseline.revision,
-        clientId: settings.clientId,
-        createdAt: this.now().toISOString(),
-      },
-    );
-    const writtenManifest = await objectStore.putManifest(manifest);
-    if (writtenManifest.status === 'conflict') return { status: 'conflict' };
-    byteLength += writtenManifest.byteLength;
-    reportCompletedWrite();
-    const head = createS3SyncHeadV4(
-      manifest,
-      writtenManifest.manifestSha256,
-      currentEncryptionKeyId,
-    );
-    const writtenHead = await objectStore.putHead(head, expectedHeadEtag);
-    if (writtenHead.status === 'conflict') return { status: 'conflict' };
-    reportCompletedWrite();
-    reportProgress('finishing');
-    const committed = await this.commitSuccessfulRevision(settings, manifest.revision);
-    this.updateIncrementalBaseline(manifest, writtenHead.etag, currentEncryptionKeyId);
-    return {
-      status: 'written',
-      result: {
-        action: 'pushed',
-        syncedAt: committed.syncedAt,
-        revision: manifest.revision,
-        byteLength,
-        ...(writtenHead.etag ? { etag: writtenHead.etag } : {}),
-      },
-    };
-  }
-
-  private async reconcile(
+  private async reconcileSettings(
     settings: PersistedS3SyncSettings,
     signal: AbortSignal,
-    reportProgress: S3SyncProgressReporter,
+    report: S3SyncProgressReporter,
   ): Promise<S3SyncResult> {
-    const { accessKeyId, secretAccessKey } = this.credentials(settings);
     const syncEncryptionKey = this.syncEncryptionKey(settings) as string;
     const previousSyncEncryptionKey = this.optionalProtectedValue(
       settings.encryptedPreviousSyncEncryptionKey,
@@ -2790,8 +1792,7 @@ export class S3SyncRuntime {
       endpoint: settings.endpoint,
       bucket: settings.bucket,
       region: settings.region,
-      accessKeyId,
-      secretAccessKey,
+      ...this.credentials(settings),
       syncEncryptionKey,
       ...(previousSyncEncryptionKey ? { previousSyncEncryptionKey } : {}),
       fetchImpl: this.fetchImpl,
@@ -2800,319 +1801,45 @@ export class S3SyncRuntime {
       timeoutMs: this.timeoutMs,
       signal,
     });
-    let recoveredLocal: S3SharedAppData | undefined;
-    let ownPublishedRevision: string | undefined;
-    const retainedUploadReferences = new Map<string, S3V4NoteReference>();
-    const retainedUploadTreeReferences = new Map<string, S3V4NotesTreeReference>();
-    const retainUploadedReferences = (references: readonly S3V4NoteReference[]): void => {
-      for (const reference of references) {
-        retainedUploadReferences.set(
-          noteContentKey(reference.id, reference.contentHash),
-          { ...reference },
-        );
-      }
-    };
-    const retainUploadedTreeReference = (reference: S3V4NotesTreeReference): void => {
-      retainedUploadTreeReferences.set(reference.contentHash, { ...reference });
-    };
-
-    for (let attempt = 0; attempt < MAX_RECONCILE_ATTEMPTS; attempt += 1) {
-      if (signal.aborted || this.shuttingDown) throw new Error('S3 sync was cancelled.');
-      reportProgress('checking');
-      const headResult = await objectStore.getHead();
-
-      if (headResult.status === 'missing') {
-        reportProgress('reading-local');
-        const local = await this.collectLocalData();
-        measureBoundedJsonBytes(local);
-        const published = await this.publishRevision(
-          objectStore,
-          settings,
-          local,
-          undefined,
-          undefined,
-          [...retainedUploadReferences.values()],
-          [...retainedUploadTreeReferences.values()],
-          reportProgress,
-        );
-        if (published.status === 'conflict') {
-          retainUploadedReferences(published.noteReferences);
-          retainUploadedTreeReference(published.notesTreeReference);
-          continue;
-        }
-        ownPublishedRevision = published.manifest.revision;
-        reportProgress('finishing');
-        const committed = await this.commitSuccessfulRevision(settings, published.manifest.revision);
-        this.updateIncrementalBaseline(
-          published.manifest,
-          published.etag,
-          getS3SyncEncryptionKeyId(syncEncryptionKey),
-        );
-        return {
-          action: 'pushed',
-          syncedAt: committed.syncedAt,
-          revision: published.manifest.revision,
-          byteLength: published.byteLength,
-          ...(published.etag ? { etag: published.etag } : {}),
-        };
-      }
-
-      const remoteResult = await objectStore.getManifest(
-        headResult.head.revision,
-        headResult.head.manifestSha256,
+    const encryptionKeyId = getS3SyncEncryptionKeyId(syncEncryptionKey);
+    const publish = async (
+      data: S3SharedAppData,
+      parentRevision?: string,
+      expectedHeadEtag?: string,
+    ): Promise<
+      | { status: 'conflict' }
+      | { status: 'written'; revision: string; byteLength: number; etag?: string }
+    > => {
+      measureBoundedJsonBytes(data);
+      const manifest = createServiceManagerSyncManifestV4({
+        schemaVersion: 4,
+        hosts: data.hosts,
+        proxy: data.proxy,
+      }, {
+        appVersion: this.options.appVersion,
+        revision: normalizedRevision(this.createRevision()),
+        ...(parentRevision ? { parentRevision } : {}),
+        clientId: settings.clientId,
+        createdAt: this.now().toISOString(),
+      });
+      report('uploading', 0, 2);
+      const written = await objectStore.putManifest(manifest);
+      if (written.status === 'conflict') return { status: 'conflict' };
+      report('uploading', 1, 2);
+      const published = await objectStore.putHead(
+        createS3SyncHeadV4(manifest, written.manifestSha256, encryptionKeyId),
+        expectedHeadEtag,
       );
-      if (remoteResult.status === 'missing') {
-        throw new Error('The S3 sync head points to a missing manifest.');
-      }
-      assertS3SyncHeadMatchesManifestV4(
-        headResult.head,
-        remoteResult.manifest,
-        remoteResult.manifestSha256,
-      );
-      if (headResult.head.encryptionKeyId !== remoteResult.encryptionKeyId) {
-        throw new Error('The S3 sync head has an invalid Sync Encryption Key identity.');
-      }
-      const requiresEncryptionMigration = remoteResult.encryptionKeyId
-        !== getS3SyncEncryptionKeyId(syncEncryptionKey);
-
-      let baseManifest: ServiceManagerSyncManifestV4 | undefined;
-      let baseReferencesUseCurrentEncryption = true;
-      let baseEncryptionKeyId: string | undefined;
-      if (settings.lastRevision === headResult.head.revision) {
-        baseManifest = remoteResult.manifest;
-        baseEncryptionKeyId = remoteResult.encryptionKeyId;
-      } else if (remoteResult.manifest.clientId === settings.clientId
-        && remoteResult.manifest.revision !== ownPublishedRevision) {
-        // The head was published by this client but never committed locally
-        // (for example, the app exited between the publish and the commit).
-        // That revision already embeds this client's own merge outcome, so it
-        // is the correct merge base; falling back to the older committed
-        // revision would merge this client's own consecutive snapshots against
-        // each other and fabricate conflict Notes. A revision published by
-        // this very reconcile attempt is excluded: conflict merges must keep
-        // re-litigating against the frozen pre-conflict base on retry.
-        baseManifest = remoteResult.manifest;
-        baseEncryptionKeyId = remoteResult.encryptionKeyId;
-      } else if (settings.lastRevision) {
-        const baseResult = await objectStore.getManifest(settings.lastRevision);
-        if (baseResult.status === 'missing') {
-          throw new Error('The previous S3 sync manifest is missing. Local changes were not merged.');
-        }
-        baseManifest = baseResult.manifest;
-        baseEncryptionKeyId = baseResult.encryptionKeyId;
-        baseReferencesUseCurrentEncryption = baseResult.encryptionKeyId
-          === getS3SyncEncryptionKeyId(syncEncryptionKey);
-      }
-
-      reportProgress('reading-local');
-      const local = await this.collectLocalData();
-      measureBoundedJsonBytes(local);
-      const localGeneration = this.dirtyGeneration;
-      const knownNotes = new Map<string, Note>();
-      for (const note of local.notes.notes) {
-        knownNotes.set(noteContentKey(note.id, hashS3V4NoteContent(note)), cloneNoteValue(note));
-      }
-      const objectCache = new Map<string, Note>();
-      const knownTrees = new Map<string, NotesTreeSnapshot>();
-      const localTreePayload = notesTreePayloadFromSnapshot(local.notes.tree);
-      knownTrees.set(hashS3V4NotesTreeContent(localTreePayload), cloneNotesTreeValue(local.notes.tree));
-      const treeObjectCache = new Map<string, NotesTreeSnapshot>();
-      const cloudItemTotal = remoteResult.manifest.data.notes.items.length + 1
-        + (baseManifest ? baseManifest.data.notes.items.length + 1 : 0);
-      let cloudItemsCompleted = 0;
-      const reportCloudItem = (): void => {
-        cloudItemsCompleted += 1;
-        reportProgress('reading-cloud', cloudItemsCompleted, cloudItemTotal);
-      };
-      reportProgress('reading-cloud', 0, cloudItemTotal);
-      const cloud = await this.materializeManifest(
-        objectStore,
-        remoteResult.manifest,
-        remoteResult.encryptionKeyId,
-        knownNotes,
-        objectCache,
-        knownTrees,
-        treeObjectCache,
-        reportCloudItem,
-      );
-      const base = baseManifest
-        ? await this.materializeManifest(
-          objectStore,
-          baseManifest,
-          baseEncryptionKeyId as string,
-          knownNotes,
-          objectCache,
-          knownTrees,
-          treeObjectCache,
-          reportCloudItem,
-        )
-        : undefined;
-
-      reportProgress('merging');
-      const merged = mergeS3SharedAppData({ base, local, cloud, now: this.now().toISOString() });
-      const mergedData = canonicalizeSharedNotes(merged.data);
-      measureBoundedJsonBytes(mergedData);
-      if (merged.discardedLocalSections.length > 0
-        && (!recoveredLocal || !isDeepStrictEqual(recoveredLocal, local))) {
-        await this.persistLocalRecovery(settings, local, syncEncryptionKey);
-        recoveredLocal = local;
-      }
-      const conflictCount = merged.conflictCount + merged.discardedLocalSections.length;
-      const applyRequired = !isDeepStrictEqual(local, mergedData);
-      if (isDeepStrictEqual(mergedData, cloud) && !requiresEncryptionMigration) {
-        if (applyRequired) {
-          reportProgress('applying');
-          if (!await this.applyDataIfLocalUnchanged(local, localGeneration, mergedData)) continue;
-        }
-        reportProgress('finishing');
-        const committed = await this.commitSuccessfulRevision(settings, headResult.head.revision);
-        this.updateIncrementalBaseline(
-          remoteResult.manifest,
-          headResult.etag,
-          remoteResult.encryptionKeyId,
-        );
-        return {
-          action: conflictCount > 0 ? 'conflict' : applyRequired ? 'pulled' : 'up-to-date',
-          syncedAt: committed.syncedAt,
-          revision: headResult.head.revision,
-          ...(conflictCount > 0 ? { conflictCount } : {}),
-        };
-      }
-
-      const reusableReferences = [
-        ...(!requiresEncryptionMigration && baseManifest && baseReferencesUseCurrentEncryption
-          ? baseManifest.data.notes.items
-          : []),
-        ...retainedUploadReferences.values(),
-        ...(!requiresEncryptionMigration ? remoteResult.manifest.data.notes.items : []),
-      ];
-      const reusableTreeReferences = [
-        ...(!requiresEncryptionMigration && baseManifest && baseReferencesUseCurrentEncryption
-          ? [baseManifest.data.notes.tree]
-          : []),
-        ...retainedUploadTreeReferences.values(),
-        ...(!requiresEncryptionMigration ? [remoteResult.manifest.data.notes.tree] : []),
-      ];
-      const published = await this.publishRevision(
-        objectStore,
-        settings,
-        mergedData,
-        headResult.head.revision,
-        headResult.etag,
-        reusableReferences,
-        reusableTreeReferences,
-        reportProgress,
-      );
-      if (published.status === 'conflict') {
-        retainUploadedReferences(published.noteReferences);
-        retainUploadedTreeReference(published.notesTreeReference);
-        continue;
-      }
-      ownPublishedRevision = published.manifest.revision;
-      let committed: { settings: PersistedS3SyncSettings; syncedAt: string } | undefined;
-      if (conflictCount === 0) {
-        // The cloud already owns this conflict-free revision, so advance the
-        // merge base before the local apply. When the apply is skipped because
-        // local data changed mid-sync (for example, while the user keeps
-        // typing), the next attempt must merge against the just-published
-        // revision; a stale base would merge this client's own consecutive
-        // snapshots against each other and spawn a false conflict Note per
-        // captured keystroke state. Conflict merges keep the conservative
-        // commit-after-apply order so their resolution stays enforceable
-        // while fenced applies retry.
-        committed = await this.commitSuccessfulRevision(settings, published.manifest.revision);
-        settings.lastRevision = published.manifest.revision;
-      }
-      if (applyRequired) {
-        reportProgress('applying');
-        if (!await this.applyDataIfLocalUnchanged(local, localGeneration, mergedData)) continue;
-      }
-      reportProgress('finishing');
-      if (!committed) {
-        committed = await this.commitSuccessfulRevision(settings, published.manifest.revision);
-      }
-      this.updateIncrementalBaseline(
-        published.manifest,
-        published.etag,
-        getS3SyncEncryptionKeyId(syncEncryptionKey),
-      );
+      if (published.status === 'conflict') return { status: 'conflict' };
+      report('uploading', 2, 2);
       return {
-        action: conflictCount > 0 ? 'conflict' : 'pushed',
-        syncedAt: committed.syncedAt,
-        revision: published.manifest.revision,
-        byteLength: published.byteLength,
+        status: 'written',
+        revision: manifest.revision,
+        byteLength: written.byteLength,
         ...(published.etag ? { etag: published.etag } : {}),
-        ...(conflictCount > 0 ? { conflictCount } : {}),
       };
-    }
-    throw new Error('S3 sync changed concurrently too many times. Try again.');
-  }
-
-  private databaseConnection(
-    settings: PersistedS3SyncSettings,
-    signal?: AbortSignal,
-  ): NotesDatabaseS3Options {
-    const previousSyncEncryptionKey = this.optionalProtectedValue(
-      settings.encryptedPreviousSyncEncryptionKey,
-      'The previous Sync Encryption Key',
-    );
-    return {
-      endpoint: settings.endpoint,
-      bucket: settings.bucket,
-      region: settings.region,
-      ...this.credentials(settings),
-      syncEncryptionKey: this.syncEncryptionKey(settings) as string,
-      ...(previousSyncEncryptionKey
-        ? { previousSyncEncryptionKey: normalizeS3SyncEncryptionKey(previousSyncEncryptionKey) } : {}),
-      fetchImpl: this.fetchImpl,
-      now: this.now,
-      timeoutMs: this.timeoutMs,
-      signal,
     };
-  }
 
-  private async loadLegacyNotes(
-    settings: PersistedS3SyncSettings,
-    signal: AbortSignal,
-  ): Promise<LegacyNotesSource | undefined> {
-    const objectStore = new S3V4ObjectStore(this.databaseConnection(settings, signal));
-    const head = await objectStore.getHead();
-    if (head.status === 'missing') return undefined;
-    const remote = await objectStore.getManifest(head.head.revision, head.head.manifestSha256);
-    if (remote.status === 'missing') throw new Error('The S3 sync head points to a missing manifest.');
-    assertS3SyncHeadMatchesManifestV4(head.head, remote.manifest, remote.manifestSha256);
-    if (head.head.encryptionKeyId !== remote.encryptionKeyId) {
-      throw new Error('The S3 sync head has an invalid Sync Encryption Key identity.');
-    }
-    let base = settings.lastRevision === remote.manifest.revision
-      || remote.manifest.clientId === settings.clientId ? remote : undefined;
-    if (!base && settings.lastRevision) {
-      const previous = await objectStore.getManifest(settings.lastRevision);
-      if (previous.status === 'missing') {
-        throw new Error('The previous S3 sync manifest is missing. Local changes were not merged.');
-      }
-      base = previous;
-    }
-    const knownNotes = new Map<string, Note>();
-    const objectCache = new Map<string, Note>();
-    const knownTrees = new Map<string, NotesTreeSnapshot>();
-    const treeCache = new Map<string, NotesTreeSnapshot>();
-    const materialize = (source: typeof remote): Promise<S3SharedAppData> => this.materializeManifest(
-      objectStore, source.manifest, source.encryptionKeyId,
-      knownNotes, objectCache, knownTrees, treeCache,
-    );
-    const cloud = (await materialize(remote)).notes;
-    return { cloud, ...(base ? { base: base === remote ? cloud : (await materialize(base)).notes } : {}) };
-  }
-
-  private async reconcileSettings(
-    settings: PersistedS3SyncSettings,
-    signal: AbortSignal,
-    report: S3SyncProgressReporter,
-  ): Promise<S3SyncResult> {
-    const connection = this.databaseConnection(settings, signal);
-    const objectStore = new S3V4ObjectStore({ ...connection, createRandomBytes: this.createRandomBytes });
-    const encryptionKeyId = getS3SyncEncryptionKeyId(connection.syncEncryptionKey);
     let ownPublishedRevision: string | undefined;
     let recoveredLocal: S3SharedAppData | undefined;
     for (let attempt = 0; attempt < MAX_RECONCILE_ATTEMPTS; attempt += 1) {
@@ -3122,28 +1849,26 @@ export class S3SyncRuntime {
       if (head.status === 'missing') {
         report('reading-local');
         const local = settingsOnlyData(await this.collectLocalData());
-        const published = await this.publishRevision(objectStore, settings, local, undefined, undefined, [], [], report);
+        const published = await publish(local);
         if (published.status === 'conflict') continue;
         report('finishing');
-        const committed = await this.commitSuccessfulRevision(settings, published.manifest.revision);
+        const committed = await this.commitSuccessfulRevision(settings, published.revision);
         return {
-          action: 'pushed', syncedAt: committed.syncedAt, revision: published.manifest.revision,
-          byteLength: published.byteLength, ...(published.etag ? { etag: published.etag } : {}),
+          action: 'pushed',
+          syncedAt: committed.syncedAt,
+          revision: published.revision,
+          byteLength: published.byteLength,
+          ...(published.etag ? { etag: published.etag } : {}),
         };
       }
+
       const remote = await objectStore.getManifest(head.head.revision, head.head.manifestSha256);
       if (remote.status === 'missing') throw new Error('The S3 sync head points to a missing manifest.');
       assertS3SyncHeadMatchesManifestV4(head.head, remote.manifest, remote.manifestSha256);
       if (head.head.encryptionKeyId !== remote.encryptionKeyId) {
         throw new Error('The S3 sync head has an invalid Sync Encryption Key identity.');
       }
-      // Preserve v4 key invariants even when no legacy Note bodies are downloaded.
-      if (remote.manifest.data.notes.items.some((reference) => reference.encryptionKeyId !== remote.encryptionKeyId)) {
-        throw new Error('The S3 manifest mixes Note objects encrypted with a different key.');
-      }
-      if (remote.manifest.data.notes.tree.encryptionKeyId !== remote.encryptionKeyId) {
-        throw new Error('The S3 manifest references a Notes tree encrypted with a different key.');
-      }
+
       let base: S3SharedAppData | undefined;
       if (settings.lastRevision === remote.manifest.revision
         || (remote.manifest.clientId === settings.clientId && remote.manifest.revision !== ownPublishedRevision)) {
@@ -3155,66 +1880,35 @@ export class S3SyncRuntime {
         }
         base = settingsOnlyData(previous.manifest.data);
       }
+
       report('reading-local');
       const local = settingsOnlyData(await this.collectLocalData());
+      const localGeneration = this.dirtyGeneration;
       const cloud = settingsOnlyData(remote.manifest.data);
       report('merging');
-      const merged = mergeS3SharedAppData({ base, local, cloud, now: this.now().toISOString() });
+      const merged = mergeS3SharedAppData({ base, local, cloud });
       const data = settingsOnlyData(merged.data);
       measureBoundedJsonBytes(data);
       if (merged.discardedLocalSections.length > 0 && !isDeepStrictEqual(recoveredLocal, local)) {
-        await this.persistLocalRecovery(settings, local, connection.syncEncryptionKey);
+        await this.persistLocalRecovery(settings, local, syncEncryptionKey);
         recoveredLocal = local;
       }
-      const conflictCount = merged.conflictCount + merged.discardedLocalSections.length;
+      const conflictCount = merged.discardedLocalSections.length;
       const applyRequired = !isDeepStrictEqual(local, data);
       const rotation = remote.encryptionKeyId !== encryptionKeyId;
+      const publishRequired = rotation || !isDeepStrictEqual(data, cloud);
       let revision = remote.manifest.revision;
       let byteLength: number | undefined;
       let etag: string | undefined = head.etag;
       let committed: { settings: PersistedS3SyncSettings; syncedAt: string } | undefined;
-      const publishRequired = rotation || !isDeepStrictEqual(data, cloud);
       if (publishRequired) {
-        if (rotation) {
-          // Re-encrypt the exact legacy cloud workspace, leaving its originals intact.
-          const legacy = await this.materializeManifest(
-            objectStore, remote.manifest, remote.encryptionKeyId,
-            new Map(), new Map(), new Map(), new Map(),
-          );
-          const published = await this.publishRevision(
-            objectStore, settings, { ...data, notes: legacy.notes },
-            remote.manifest.revision, head.etag, [], [], report,
-          );
-          if (published.status === 'conflict') continue;
-          revision = published.manifest.revision;
-          byteLength = published.byteLength;
-          etag = published.etag;
-        } else {
-          // Always take Notes references from this attempt's head, including after CAS loss.
-          const manifest = createServiceManagerSyncManifestV4({
-            ...remote.manifest.data, hosts: data.hosts, proxy: data.proxy,
-          }, {
-            appVersion: this.options.appVersion,
-            revision: normalizedRevision(this.createRevision()),
-            parentRevision: remote.manifest.revision,
-            clientId: settings.clientId,
-            createdAt: this.now().toISOString(),
-          });
-          report('uploading', 0, 2);
-          const written = await objectStore.putManifest(manifest);
-          if (written.status === 'conflict') continue;
-          report('uploading', 1, 2);
-          const published = await objectStore.putHead(
-            createS3SyncHeadV4(manifest, written.manifestSha256, encryptionKeyId), head.etag,
-          );
-          if (published.status === 'conflict') continue;
-          report('uploading', 2, 2);
-          revision = manifest.revision;
-          byteLength = written.byteLength;
-          etag = published.etag;
-        }
+        const published = await publish(data, remote.manifest.revision, head.etag);
+        if (published.status === 'conflict') continue;
+        revision = published.revision;
+        byteLength = published.byteLength;
+        etag = published.etag;
         ownPublishedRevision = revision;
-        // Avoid treating a conflict-free self-publish as a competing settings edit on retry.
+        // A conflict-free self-publish is the merge base for a fenced retry.
         if (conflictCount === 0) {
           committed = await this.commitSuccessfulRevision(settings, revision);
           settings.lastRevision = revision;
@@ -3222,16 +1916,14 @@ export class S3SyncRuntime {
       }
       if (applyRequired) {
         report('applying');
-        // The applier checks expectedLocal inside its mutation queue. Notes typing
-        // may change dirtyGeneration, but must never fence a settings-only apply.
-        if (!isDeepStrictEqual(settingsOnlyData(await this.collectLocalData()), local)
-          || !await this.applyData(data, local)) continue;
+        if (!await this.applyDataIfLocalUnchanged(local, localGeneration, data)) continue;
       }
       report('finishing');
       committed ??= await this.commitSuccessfulRevision(settings, revision);
       return {
         action: conflictCount > 0 ? 'conflict' : publishRequired ? 'pushed' : applyRequired ? 'pulled' : 'up-to-date',
-        syncedAt: committed.syncedAt, revision,
+        syncedAt: committed.syncedAt,
+        revision,
         ...(conflictCount > 0 ? { conflictCount } : {}),
         ...(byteLength !== undefined ? { byteLength } : {}),
         ...(etag ? { etag } : {}),
@@ -3240,7 +1932,7 @@ export class S3SyncRuntime {
     throw new Error('S3 sync changed concurrently too many times. Try again.');
   }
 
-  private async performSync(forceFull: boolean, manual = false, checkOnly = false, settingsOnly = false): Promise<S3SyncResult> {
+  private async performSync(): Promise<S3SyncResult> {
     if (this.shuttingDown) throw new Error('S3 sync was cancelled.');
     const settings = { ...(await this.ensureSettings()) };
     if (!isConfigured(settings)) {
@@ -3248,14 +1940,6 @@ export class S3SyncRuntime {
       throw new Error('S3 sync settings are incomplete.');
     }
     const startingGeneration = this.dirtyGeneration;
-    const notesIntent = this.pendingNotesIntent(startingGeneration);
-    let performedFull = forceFull
-      || !this.startupSyncComplete
-      || !this.baselineManifest
-      || !this.baselineHeadEtag
-      || (this.pendingFullGeneration !== undefined
-        && this.pendingFullGeneration <= startingGeneration)
-      || !notesIntent;
     this.updateState({
       status: 'syncing',
       pending: this.state.pending,
@@ -3269,76 +1953,7 @@ export class S3SyncRuntime {
     try {
       const reportProgress = (phase: S3SyncProgressPhase, completedItems?: number, totalItems?: number): void =>
         this.reportSyncProgress(phase, completedItems, totalItems);
-      let result: S3SyncResult;
-      if (this.options.notesDatabase && (settingsOnly || !this.notesDatabase)) {
-        // Server Notes disable only the database channel, never downgrade settings to legacy Notes sync.
-        performedFull = true;
-        result = await this.reconcileSettings(settings, controller.signal, reportProgress);
-      } else if (this.notesDatabase) {
-        performedFull = true;
-        const notesAction = await this.notesDatabase.sync(
-          this.databaseConnection(settings, controller.signal),
-          () => this.loadLegacyNotes(settings, controller.signal),
-          checkOnly ? 'check' : manual ? 'manual' : 'auto',
-          () => reportProgress('uploading'),
-        ).catch(async (error: unknown) => {
-          await this.publishNotesGuard(this.notesGuard.status === 'diverged' || this.notesGuard.status === 'remote-updated'
-            ? this.notesGuard.status : 'offline');
-          throw error;
-        });
-        await this.publishNotesGuard(notesAction === 'remote-updated' || notesAction === 'diverged' ? notesAction : 'ready');
-        result = await this.reconcileSettings(settings, controller.signal, reportProgress);
-        if (notesAction === 'remote-updated' || notesAction === 'diverged') {
-          throw new Error(notesAction === 'diverged'
-            ? 'Notes cannot sync: local and remote databases have diverged. Both copies were preserved.'
-            : 'Remote Notes have changed. Open Notes and click Sync to continue editing.');
-        }
-        result = {
-          ...result,
-          action: result.action === 'conflict' ? 'conflict'
-            : result.action === 'pushed' || notesAction === 'pushed' ? 'pushed'
-              : result.action === 'pulled' || notesAction === 'pulled' ? 'pulled' : 'up-to-date',
-        };
-        // Both formats now use the current key. Retain the fallback on every failure.
-        if (!checkOnly) await this.enqueueSettingsMutation(async () => {
-          const current = await this.ensureSettings();
-          if (!current.encryptedPreviousSyncEncryptionKey
-            || current.encryptedPreviousSyncEncryptionKey !== settings.encryptedPreviousSyncEncryptionKey
-            || current.encryptedSyncEncryptionKey !== settings.encryptedSyncEncryptionKey
-            || current.endpoint !== settings.endpoint || current.bucket !== settings.bucket) return;
-          const { encryptedPreviousSyncEncryptionKey: _previousKey, ...next } = current;
-          await this.persist(next);
-          this.settings = next;
-        });
-      } else if (!performedFull && notesIntent) {
-        const incremental = await this.publishIncrementalNotes(
-          settings,
-          notesIntent,
-          startingGeneration,
-          controller.signal,
-          reportProgress,
-        );
-        if (incremental.status === 'written') {
-          result = incremental.result;
-        } else {
-          this.clearIncrementalBaseline();
-          performedFull = true;
-          result = await this.reconcile(settings, controller.signal, reportProgress);
-        }
-      } else {
-        result = await this.reconcile(settings, controller.signal, reportProgress);
-      }
-      if (checkOnly) {
-        this.updateState({ ...this.state, status: this.state.pending ? 'pending' : 'synced', phase: undefined });
-        if (!this.debounceTimer) this.scheduleDatabaseUpload();
-        return result;
-      }
-      this.clearLocalChangesThrough(startingGeneration);
-      if (this.notesDatabase) {
-        this.notesUploadSchedule.succeeded(this.now().getTime(), this.dirtyGeneration !== startingGeneration);
-        if (this.debounceTimer) clearTimeout(this.debounceTimer);
-        this.debounceTimer = undefined;
-      }
+      const result = await this.reconcileSettings(settings, controller.signal, reportProgress);
       if (this.dirtyGeneration !== startingGeneration) {
         this.updateState({
           status: 'pending',
@@ -3347,8 +1962,7 @@ export class S3SyncRuntime {
           lastSyncedAt: result.syncedAt,
           ...(result.revision ? { lastRevision: result.revision } : {}),
         });
-        if (this.notesDatabase) this.scheduleDatabaseUpload();
-        else this.scheduleSync(AUTO_SYNC_DEBOUNCE_MS, true, false);
+        this.scheduleSync(AUTO_SYNC_DEBOUNCE_MS, true);
       } else {
         await this.clearPendingIntent(startingGeneration);
         if (this.dirtyGeneration !== startingGeneration) {
@@ -3359,10 +1973,7 @@ export class S3SyncRuntime {
             lastSyncedAt: result.syncedAt,
             ...(result.revision ? { lastRevision: result.revision } : {}),
           });
-          if (this.notesDatabase) {
-            this.notesUploadSchedule.changed(this.now().getTime());
-            this.scheduleDatabaseUpload();
-          } else this.scheduleSync(AUTO_SYNC_DEBOUNCE_MS, true, false);
+          this.scheduleSync(AUTO_SYNC_DEBOUNCE_MS, true);
         } else {
           this.updateState({
             status: result.action === 'conflict' ? 'conflict' : 'synced',
@@ -3377,14 +1988,12 @@ export class S3SyncRuntime {
     } catch (error) {
       if (this.shuttingDown || controller.signal.aborted) throw new Error('S3 sync was cancelled.');
       try {
-        this.options.onDiagnostic?.({ kind: 'sync-failure', phase: this.state.phase ?? 'unknown',
-          manual, checkOnly, settingsOnly, appVersion: this.options.appVersion });
+        this.options.onDiagnostic?.({
+          kind: 'sync-failure',
+          phase: this.state.phase ?? 'unknown',
+          appVersion: this.options.appVersion,
+        });
       } catch { /* Diagnostics must not affect synchronization. */ }
-      if (this.notesDatabase && !checkOnly) {
-        this.notesUploadSchedule.failed(this.now().getTime());
-        if (this.notesGuard.status !== 'remote-updated' && this.notesGuard.status !== 'diverged') this.scheduleDatabaseUpload();
-      }
-      if (performedFull) this.clearIncrementalBaseline();
       const message = error instanceof Error ? error.message : 'S3 sync failed.';
       this.updateState({
         status: isOfflineSyncError(error) ? 'offline' : 'error',

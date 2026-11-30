@@ -423,7 +423,11 @@ test('Notes page wires CRUD, copy, confirmation, and debounced flushes without u
   assert.match(source, /await this\.flushNote\(previousId\);\s*if \(this\.isDirty\(previousId\)\)/);
   assert.ok((source.match(/await this\.flushAllPendingSaves\(\)/g) ?? []).length >= 3);
   assert.match(source, /this\.notes\.some\(\(note\) => !this\.deletedIds\.has\(note\.id\) && this\.isDirty\(note\.id\)\)/);
-  assert.match(source, /throw new Error\('Some notes could not be saved\. Fix the save error before syncing\.'\)/);
+  assert.match(source, /window\.notesServerApi\.preserveDraft\(id, cloneNote\(expected\), draft\)/);
+  assert.match(source, /'Draft saved locally · server save pending'/);
+  assert.match(source, /window\.notesServerApi\?\.getDraft\(id\)/);
+  assert.match(source, /this\.persistedNotes\.set\(id, cloneNote\(recoveredDraft\?\.expectedNote \?\? loaded\)\)/);
+  assert.match(source, /if \(!expected \|\| !await window\.notesServerApi\.preserveDraft\(note\.id, cloneNote\(expected\), \{[\s\S]*?\}\)\) throw new Error\('The local draft could not be saved\.'\)/);
   assert.match(source, /const restoreFocusId = focusId \?\? activeItem\?\.dataset\.noteId/);
   assert.match(source, /if \(!this\.selectedId\) this\.newButton\.focus\(\)/);
   assert.match(source, /window\.notesApi\.onFlushRequested\(\(request\) => request\.persistentApplyId/);

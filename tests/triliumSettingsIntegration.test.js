@@ -138,7 +138,7 @@ test('preload exposes only the bounded Trilium prepare, image resolve, apply, ca
   assert.match(types, /interface PersistentDataReloaded \{\s*generation: number;\s*source: 's3' \| 'trilium' \| 'notes-server';[\s\S]*?persistentApplyId\?: string;[\s\S]*?hostsChanged\?: boolean;[\s\S]*?notesDelta\?: NotesWorkspaceDelta;\s*\}/);
 });
 
-test('main process owns Trilium preparation sessions and applies each import atomically before one sync marker and reload', async () => {
+test('main process owns Trilium preparation sessions and applies each import atomically before one reload', async () => {
   const [mainEntry, ipcChannels, s3Sync] = await Promise.all([
     source('src/main/core/main.ts'),
     source('src/main/core/ipcChannels.ts'),
@@ -237,8 +237,7 @@ test('main process owns Trilium preparation sessions and applies each import ato
   assert.match(applyHandler.slice(applyFlush, sharedMutation), /if \(session\.s3ImageTarget\)[\s\S]*?notesImageTarget\(settings\) !== session\.s3ImageTarget[\s\S]*?S3 settings changed after the Trilium images were imported/);
   assert.match(applyHandler, /const previousNotes = getNotesStore\(\)\.exportSnapshot\(\);[\s\S]*?const previousTombstones = getNotesStore\(\)\.exportTombstones\(\);[\s\S]*?const previousTree = getNotesTreeStore\(\)\.snapshot\(\);[\s\S]*?const previousExpanded = getNotesTreeViewStore\(\)\.snapshot\(\)\.expandedNoteIds/);
   assert.match(applyHandler, /try \{[\s\S]*?notesDelta = await getNotesWorkspaceApplyCoordinator\(\)\.replace\(\{\s*notes: merged\.notes,\s*tombstones: merged\.tombstones,\s*tree: merged\.tree,\s*\}\);[\s\S]*?\} catch \(error\) \{\s*await restoreNotesWorkspace\(previousNotes, previousTombstones, previousTree, previousExpanded\);\s*throw error;/);
-  assert.equal((applyHandler.match(/s3SyncRuntime\?\.markLocalChange\(\{/g) ?? []).length, 1);
-  assert.match(applyHandler, /if \(notesChanged \|\| treeChanged\) \{[\s\S]*?s3SyncRuntime\?\.markLocalChange\(\{[\s\S]*?upsertIds: notesDelta\.upsertedNotes[\s\S]*?deleteIds: notesDelta\.removedNoteIds[\s\S]*?treeChanged/);
+  assert.doesNotMatch(applyHandler, /markLocalChange/);
   assert.match(applyHandler, /if \(applied\.changed\) \{[\s\S]*?reloadOwnsRelease = publishPersistentDataReload\('trilium', rendererApply, \{[\s\S]*?notesDelta: applied\.notesDelta/);
   assert.match(applyHandler, /finally \{\s*if \(!reloadOwnsRelease\) releaseRendererNotesPersistentApply\(rendererApply\);/);
   assert.match(applyHandler, /phase: 'complete'[\s\S]*?message: `Imported \$\{result\.total\} Notes\.`/);
@@ -273,8 +272,9 @@ test('persistent-data reload applies precise Notes deltas and reloads Hosts only
   assert.match(reloadHandler, /event\.persistentApplyId\s*\? reloadNotesPage\(event\.persistentApplyId\)/);
   assert.match(reloadHandler, /event\.hostsChanged\s*\? Promise\.all\(\[loadHosts\(\), notesUpdate\]\)/);
   assert.match(reloadHandler, /event\.source === 'notes-server'[\s\S]*?reloadNotesPage/);
-  assert.match(main, /function publishPersistentDataReload\([\s\S]*?source: 's3' \| 'trilium'[\s\S]*?hostsChanged\?: boolean; notesDelta\?: NotesWorkspaceDelta[\s\S]*?persistentApplyId: apply\.id/);
-  assert.match(main, /publishPersistentDataReload\('s3', rendererApply, \{[\s\S]*?hostsChanged[\s\S]*?notesDelta/);
+  assert.match(main, /function publishPersistentDataReload\([\s\S]*?source: 's3' \| 'trilium' \| 'notes-server'[\s\S]*?hostsChanged\?: boolean; notesDelta\?: NotesWorkspaceDelta[\s\S]*?persistentApplyId: apply\.id/);
+  assert.match(main, /function publishSettingsDataReload\(hostsChanged: boolean\): void \{[\s\S]*?source: 's3',[\s\S]*?hostsChanged: true/);
+  assert.doesNotMatch(main, /publishPersistentDataReload\('s3'/);
   assert.doesNotMatch(main, /onDataApplied:/);
 });
 

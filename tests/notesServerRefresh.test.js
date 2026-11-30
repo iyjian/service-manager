@@ -21,7 +21,7 @@ async function fixture(t) {
   page.saveErrorNoteIds = new Set();
   page.persistedNotes = new Map(notes.map(n => [n.id, structuredClone(n)]));
   page.rebuildWorkspaceIndexes();
-  for (const key of ['renderList', 'renderEditor', 'renderTabs', 'updateSelectedSaveStatus', 'updateTabNoteName', 'queueSearchRender', 'applySyncGuard', 'updateCloudStatus']) {
+  for (const key of ['renderList', 'renderEditor', 'renderTabs', 'updateSelectedSaveStatus', 'updateTabNoteName', 'queueSearchRender', 'updateCloudStatus']) {
     page[key] = () => page.calls.push(key);
   }
   const workspace = {
@@ -111,8 +111,8 @@ test('polling does not acknowledge a revision until pending local edits and refr
   page.serverRevision = 1;
   page.editVersions.set('active', 1);
   global.window.notesServerApi = {
-    status: async () => ({ enabled: true }),
-    poll: async () => ({ enabled: true, connected: true, revision: 2, pendingDrafts: 0 }),
+    status: async () => ({ connected: true, pendingDrafts: 0, pendingRequests: 0, message: '' }),
+    poll: async () => ({ connected: true, revision: 2, pendingDrafts: 0, pendingRequests: 0, message: '' }),
   };
   page.flushAllPendingSaves = async () => page.persistedVersions.set('active', 1);
   await page.checkRemoteNotes();

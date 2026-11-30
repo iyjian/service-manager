@@ -15,22 +15,10 @@ const {
 } = require('../dist/main/s3/s3Sync');
 const { createS3SharedAppData } = require('../dist/main/s3/s3DataMerge');
 const {
-  createS3SyncHeadV4,
-  createServiceManagerNoteObjectV4,
-  createServiceManagerNotesTreeObjectV4,
-  createServiceManagerSyncManifestV4,
   buildS3V4HeadObjectUrl,
   buildS3V4ManifestObjectUrl,
-  buildS3V4NoteObjectUrl,
-  buildS3V4NotesTreeObjectUrl,
-  encryptS3ManifestV4,
-  encryptS3NoteV4,
-  encryptS3NotesTreeV4,
+  decryptS3ManifestV4,
   getS3SyncEncryptionKeyId,
-  hashS3V4NoteContent,
-  hashS3V4NotesTreeContent,
-  hashS3V4Object,
-  serializeEncryptedS3ObjectV4,
 } = require('../dist/main/s3/s3SyncV4');
 
 const ACCESS_KEY = 'AKIDEXAMPLE';
@@ -41,7 +29,6 @@ const BUCKET = 'example-bucket';
 const BUCKET_URL = `${ENDPOINT}/${BUCKET}`;
 const T0 = '2026-07-18T04:05:06.000Z';
 const T1 = '2026-07-18T05:05:06.000Z';
-const T2 = '2026-07-18T06:05:06.000Z';
 
 function fakeProtector() {
   return {
@@ -66,42 +53,7 @@ function settingsDraft(overrides = {}) {
   };
 }
 
-function note(id, content, updatedAt = T0, overrides = {}) {
-  return {
-    id,
-    name: `Note ${id}`,
-    content,
-    language: 'markdown',
-    tags: ['shared'],
-    createdAt: T0,
-    updatedAt,
-    ...overrides,
-  };
-}
-
-function sharedData(notes = [], hosts = [], noteTombstones = [], notesTree) {
-  return createS3SharedAppData({
-    hosts,
-    notes: { schemaVersion: 1, notes },
-    notesTree: notesTree ?? {
-      schemaVersion: 1,
-      nodes: notes.map((item, index) => ({
-        noteId: item.id,
-        parentId: null,
-        order: (index + 1) * 1024,
-      })),
-    },
-    noteTombstones,
-    proxy: {
-      settings: {
-        mode: 'rule',
-        customRules: [],
-      },
-    },
-  });
-}
-
-function host(id, name) {
+function host(id, name, overrides = {}) {
   return {
     id,
     name,
@@ -113,7 +65,35 @@ function host(id, name) {
     jumpHosts: [],
     forwards: [],
     services: [],
+    ...overrides,
   };
+}
+
+function note(id, content) {
+  return {
+    id,
+    name: `Note ${id}`,
+    content,
+    language: 'markdown',
+    tags: ['shared'],
+    createdAt: T0,
+    updatedAt: T0,
+  };
+}
+
+function sharedData(hosts = [], proxyOverrides = {}) {
+  const { subscriptionYaml, ...settings } = proxyOverrides;
+  return createS3SharedAppData({
+    hosts,
+    proxy: {
+      settings: {
+        mode: 'rule',
+        customRules: [],
+        ...settings,
+      },
+      ...(subscriptionYaml !== undefined ? { subscriptionYaml } : {}),
+    },
+  });
 }
 
 function clone(value) {
@@ -156,11 +136,6 @@ function createRevisionFactory(clientId) {
   return () => `${clientId}-revision-${++revision}`;
 }
 
-function createObjectIdFactory(clientId) {
-  let object = 0;
-  return () => `${clientId}-note-${++object}`;
-}
-
 async function createRuntime(t, options) {
   const userDataPath = await temporaryDirectory(t);
   await writeConfiguredSettings(userDataPath, options.clientId, options.persistedSettings);
@@ -176,16 +151,6 @@ async function createRuntime(t, options) {
       options.onSnapshotProvider?.();
       return clone(state.data);
     },
-    ...(options.notesDatabase ? { notesDatabase: options.notesDatabase } : {}),
-    notesDatabaseEnabled: options.notesDatabaseEnabled,
-    freezeNotesForGuard: options.freezeNotesForGuard,
-    onNotesSyncGuardChanged: options.onNotesSyncGuardChanged,
-    ...(options.notesIncrementalProvider ? {
-      notesIncrementalProvider: (intent) => options.notesIncrementalProvider({
-        intent: clone(intent),
-        state,
-      }),
-    } : {}),
     snapshotApplier: async (data, expectedLocal) => {
       if (options.snapshotApplier) {
         return options.snapshotApplier({ data, expectedLocal, state });
@@ -196,7 +161,6 @@ async function createRuntime(t, options) {
     fetchImpl: options.fetchImpl,
     now: options.now ?? (() => new Date(T0)),
     createRevision: options.createRevision ?? createRevisionFactory(options.clientId),
-    createObjectId: options.createObjectId ?? createObjectIdFactory(options.clientId),
     createClientId: () => options.clientId,
     createRandomBytes: options.createRandomBytes ?? ((size) => Buffer.alloc(size, size)),
     onStateChanged: (next) => {
@@ -228,7 +192,6 @@ class MemoryS3 {
     this.calls = [];
     this.objects = new Map();
     this.nextEtag = 1;
-    this.headBarrier = undefined;
     this.fetch = this.fetch.bind(this);
   }
 
@@ -238,20 +201,6 @@ class MemoryS3 {
 
   get head() {
     return this.objects.get(this.headUrl);
-  }
-
-  raceNextConditionalHeadWrites(count = 2) {
-    let release;
-    const gate = new Promise((resolve) => { release = resolve; });
-    const timer = setTimeout(() => release(), 1_000);
-    this.headBarrier = {
-      remaining: count,
-      gate,
-      release: () => {
-        clearTimeout(timer);
-        release();
-      },
-    };
   }
 
   async fetch(url, options = {}) {
@@ -276,16 +225,6 @@ class MemoryS3 {
     if (request.method !== 'PUT') return new Response('', { status: 405 });
     const ifMatch = request.headers.get('if-match');
     const ifNoneMatch = request.headers.get('if-none-match');
-    if (request.url === this.headUrl && ifMatch && this.headBarrier) {
-      const barrier = this.headBarrier;
-      barrier.remaining -= 1;
-      if (barrier.remaining === 0) {
-        this.headBarrier = undefined;
-        barrier.release();
-      }
-      await barrier.gate;
-    }
-
     const current = this.objects.get(request.url);
     if (ifNoneMatch === '*' && current) return new Response('', { status: 412 });
     if (ifMatch !== null && (!current || current.etag !== ifMatch)) {
@@ -295,112 +234,6 @@ class MemoryS3 {
     this.objects.set(request.url, { body: String(request.body ?? ''), etag });
     return new Response('', { status: 200, headers: { etag } });
   }
-}
-
-function serializedRemoteNote(entry) {
-  return serializeEncryptedS3ObjectV4(encryptS3NoteV4(
-    createServiceManagerNoteObjectV4(entry.note, entry.objectId),
-    SYNC_KEY,
-    (size) => Buffer.alloc(size, size),
-  ));
-}
-
-function seedRemoteNotesTree(s3, noteIds, objectId, syncKey = SYNC_KEY) {
-  const tree = {
-    schemaVersion: 1,
-    root: [...noteIds],
-    order: Object.fromEntries(noteIds.map((noteId, index) => [noteId, (index + 1) * 1024])),
-    parent: Object.fromEntries(noteIds.map((noteId) => [noteId, null])),
-  };
-  const object = createServiceManagerNotesTreeObjectV4(tree, objectId);
-  const body = serializeEncryptedS3ObjectV4(encryptS3NotesTreeV4(
-    object,
-    syncKey,
-    (size) => Buffer.alloc(size, size),
-  ));
-  const reference = {
-    objectId,
-    sha256: hashS3V4Object(body),
-    contentHash: hashS3V4NotesTreeContent(tree),
-    encryptionKeyId: getS3SyncEncryptionKeyId(syncKey),
-  };
-  s3.objects.set(buildS3V4NotesTreeObjectUrl(ENDPOINT, BUCKET, objectId), {
-    body,
-    etag: '"seed-tree"',
-  });
-  return reference;
-}
-
-function seedGeneratedV4Manifest(s3, entries, revision = 'remote-revision-1') {
-  const references = entries.map((entry) => {
-    const body = serializedRemoteNote(entry);
-    return {
-      id: entry.note.id,
-      objectId: entry.objectId,
-      sha256: hashS3V4Object(body),
-      contentHash: hashS3V4NoteContent(entry.note),
-      encryptionKeyId: getS3SyncEncryptionKeyId(SYNC_KEY),
-    };
-  });
-  const tree = seedRemoteNotesTree(
-    s3,
-    entries.map((entry) => entry.note.id),
-    `${revision}-tree`,
-  );
-  const manifest = createServiceManagerSyncManifestV4({
-    schemaVersion: 4,
-    hosts: { schemaVersion: 1, items: [] },
-    notes: { schemaVersion: 4, items: references, tombstones: [], tree },
-    proxy: { schemaVersion: 1, settings: { mode: 'rule', customRules: [] } },
-  }, {
-    appVersion: '0.3.19',
-    revision,
-    clientId: 'remote-client',
-    createdAt: T0,
-  });
-  const manifestBody = serializeEncryptedS3ObjectV4(encryptS3ManifestV4(
-    manifest,
-    SYNC_KEY,
-    (size) => Buffer.alloc(size, size),
-  ));
-  const head = createS3SyncHeadV4(
-    manifest,
-    hashS3V4Object(manifestBody),
-    getS3SyncEncryptionKeyId(SYNC_KEY),
-  );
-  s3.objects.set(buildS3V4ManifestObjectUrl(ENDPOINT, BUCKET, revision), {
-    body: manifestBody,
-    etag: '"seed-manifest"',
-  });
-  s3.objects.set(buildS3V4HeadObjectUrl(ENDPOINT, BUCKET), {
-    body: JSON.stringify(head),
-    etag: '"seed-head"',
-  });
-  return references;
-}
-
-function generatedNoteFetch(s3, entries, missingObjectIds = new Set()) {
-  const entryByUrl = new Map(entries.map((entry) => [
-    buildS3V4NoteObjectUrl(ENDPOINT, BUCKET, entry.objectId),
-    entry,
-  ]));
-  const stats = { noteGets: 0 };
-  return {
-    stats,
-    fetch: async (url, options = {}) => {
-      const objectUrl = String(url);
-      const entry = entryByUrl.get(objectUrl);
-      if ((options.method ?? 'GET') === 'GET' && entry) {
-        stats.noteGets += 1;
-        if (missingObjectIds.has(entry.objectId)) return new Response('', { status: 404 });
-        return new Response(serializedRemoteNote(entry), {
-          status: 200,
-          headers: { etag: '"generated-note"' },
-        });
-      }
-      return s3.fetch(url, options);
-    },
-  };
 }
 
 test('S3 runtime keeps Notes image upload and load on the configured private target', async (t) => {
@@ -511,7 +344,24 @@ test('S3 runtime reports Notes image storage as unavailable until Endpoint, Buck
     await runtime.uploadNoteImage({ bytes: new Uint8Array(png()), mimeType: 'image/png' }),
     { status: 'not-configured' },
   );
+  assert.deepEqual(await runtime.listNoteShares('unconfigured-note'), []);
   assert.equal(fetchCalls, 0);
+});
+
+test('S3 runtime creates Note shares without using the settings sync objects', async (t) => {
+  const s3 = new MemoryS3();
+  const work = await createRuntime(t, {
+    clientId: 'notes-share-client',
+    data: sharedData(),
+    fetchImpl: s3.fetch,
+  });
+  const shared = await work.runtime.createNoteShare(note('share-note', '# Shared safely'), 24);
+  assert.equal(shared.title, 'Note share-note');
+  assert.equal(shared.status, 'active');
+  assert.match(shared.url, /\/service-manager\/v4\/shares\//);
+  assert.equal(s3.calls.filter((call) => call.method === 'PUT').length, 2);
+  assert.ok(s3.calls.every((call) => !call.url.includes('/service-manager/v4/manifests/')));
+  assert.ok(s3.calls.every((call) => call.url !== s3.headUrl));
 });
 
 test('S3 settings validation accepts a root endpoint and a separate bucket', () => {
@@ -568,7 +418,7 @@ test('S3 settings validation accepts a root endpoint and a separate bucket', () 
 });
 
 test('S3 shared data size is rejected before full serialization', () => {
-  assert.equal(measureBoundedJsonBytes({ notes: [{ content: 'hello' }] }, 64), 31);
+  assert.equal(measureBoundedJsonBytes({ items: [{ content: 'hello' }] }, 64), 31);
   for (const value of ['quote"slash\\', '\u0000\b\t\n\f\r', '中文🙂', '\ud800']) {
     assert.equal(measureBoundedJsonBytes({ value }, 1_024), Buffer.byteLength(JSON.stringify({ value }), 'utf8'));
   }
@@ -576,7 +426,7 @@ test('S3 shared data size is rejected before full serialization', () => {
     assert.equal(measureBoundedJsonBytes(value, 1_024), Buffer.byteLength(JSON.stringify(value), 'utf8'));
   }
   assert.throws(
-    () => measureBoundedJsonBytes({ notes: [{ content: 'x'.repeat(128) }] }, 64),
+    () => measureBoundedJsonBytes({ items: [{ content: 'x'.repeat(128) }] }, 64),
     /snapshot is too large to sync/,
   );
   const circular = {};
@@ -662,7 +512,7 @@ test('S3SyncRuntime preserves its merge base across AK, Region, and temporary cr
     lastRevision: 'stable-v4-base',
     lastSyncedAt: T0,
   });
-  const createRuntime = () => new S3SyncRuntime({
+  const createTestRuntime = () => new S3SyncRuntime({
     userDataPath,
     appVersion: '0.3.19',
     credentialProtector: fakeProtector(),
@@ -670,7 +520,7 @@ test('S3SyncRuntime preserves its merge base across AK, Region, and temporary cr
     createClientId: () => 'must-not-replace-stable-client',
   });
 
-  let runtime = createRuntime();
+  let runtime = createTestRuntime();
   await runtime.saveSettings(settingsDraft({
     region: 'eu-west-1',
     accessKeyId: 'ROTATEDAK',
@@ -681,7 +531,7 @@ test('S3SyncRuntime preserves its merge base across AK, Region, and temporary cr
   assert.equal(persisted.lastSyncedAt, T0);
   assert.equal(typeof persisted.encryptedSyncEncryptionKey, 'string');
 
-  runtime = createRuntime();
+  runtime = createTestRuntime();
   await runtime.saveSettings({
     endpoint: ENDPOINT,
     bucket: BUCKET,
@@ -697,13 +547,13 @@ test('S3SyncRuntime preserves its merge base across AK, Region, and temporary cr
   assert.deepEqual(await runtime.revealS3SyncCredentials(), { syncEncryptionKey: SYNC_KEY });
   assert.doesNotMatch(JSON.stringify(persisted), new RegExp(SECRET_KEY.replace(/[+]/g, '\\+')));
 
-  runtime = createRuntime();
+  runtime = createTestRuntime();
   await runtime.saveSettings(settingsDraft({ region: 'eu-west-1', accessKeyId: 'RESTOREDAK' }));
   await runtime.shutdown();
   persisted = JSON.parse(await readFile(settingsPath, 'utf8'));
   assert.equal(persisted.lastRevision, 'stable-v4-base');
 
-  runtime = createRuntime();
+  runtime = createTestRuntime();
   await runtime.saveSettings(settingsDraft({
     region: 'eu-west-1',
     accessKeyId: 'DIFFERENTAK',
@@ -755,7 +605,7 @@ test('S3SyncRuntime persists pending local intent across shutdown and clears it 
   const s3 = new MemoryS3();
   const work = await createRuntime(t, {
     clientId: 'pending-client',
-    data: sharedData([note('note-1', 'initial')]),
+    data: sharedData([host('host-1', 'Initial Host')]),
     fetchImpl: s3.fetch,
   });
   await work.runtime.syncAllDataToS3();
@@ -763,7 +613,7 @@ test('S3SyncRuntime persists pending local intent across shutdown and clears it 
   let persisted = JSON.parse(await readFile(settingsPath, 'utf8'));
   assert.equal('pendingSince' in persisted, false);
 
-  work.state.data = sharedData([note('note-1', 'offline edit', T1)]);
+  work.state.data = sharedData([host('host-1', 'Offline Host')]);
   work.runtime.markLocalChange();
   await work.runtime.shutdown();
   persisted = JSON.parse(await readFile(settingsPath, 'utf8'));
@@ -778,7 +628,6 @@ test('S3SyncRuntime persists pending local intent across shutdown and clears it 
     fetchImpl: s3.fetch,
     now: () => new Date(T1),
     createRevision: createRevisionFactory('pending-reopened'),
-    createObjectId: createObjectIdFactory('pending-reopened'),
     createClientId: () => 'must-not-replace-pending-client',
     createRandomBytes: (size) => Buffer.alloc(size, size),
   });
@@ -802,7 +651,7 @@ test('S3SyncRuntime persists a new local pending intent while an S3 request is s
     if (
       !requestBlocked
       && (options.method ?? 'GET') === 'PUT'
-      && String(url).includes('/service-manager/v4/notes-trees/')
+      && String(url) === s3.headUrl
     ) {
       requestBlocked = true;
       markRequestStarted();
@@ -812,7 +661,7 @@ test('S3SyncRuntime persists a new local pending intent while an S3 request is s
   };
   const work = await createRuntime(t, {
     clientId: 'pending-during-request',
-    data: sharedData([note('note-1', 'initial')]),
+    data: sharedData([host('host-1', 'Initial Host')]),
     fetchImpl,
   });
 
@@ -824,9 +673,9 @@ test('S3SyncRuntime persists a new local pending intent while an S3 request is s
     assert.equal(progressBeforeEdit.phase, 'uploading');
     assert.deepEqual(
       [progressBeforeEdit.completedItems, progressBeforeEdit.totalItems],
-      [1, 4],
+      [1, 2],
     );
-    work.state.data = sharedData([note('note-1', 'edited while syncing', T1)]);
+    work.state.data = sharedData([host('host-1', 'Edited While Syncing')]);
     work.runtime.markLocalChange();
 
     const settingsPath = path.join(work.userDataPath, 's3-sync.json');
@@ -1034,7 +883,7 @@ test('S3 reconciliation publishes concise bounded progress and clears it at comp
   const s3 = new MemoryS3();
   const work = await createRuntime(t, {
     clientId: 'progress-push',
-    data: sharedData([note('private-note-id', 'private content')]),
+    data: sharedData([host('private-host-id', 'Private Host')]),
     fetchImpl: s3.fetch,
   });
 
@@ -1050,11 +899,11 @@ test('S3 reconciliation publishes concise bounded progress and clears it at comp
   const uploadStates = syncingStates.filter((state) => state.phase === 'uploading');
   assert.deepEqual(
     [uploadStates[0].completedItems, uploadStates[0].totalItems],
-    [0, 4],
+    [0, 2],
   );
   assert.deepEqual(
     [uploadStates.at(-1).completedItems, uploadStates.at(-1).totalItems],
-    [4, 4],
+    [2, 2],
   );
   for (const state of uploadStates) {
     assert.ok(Number.isSafeInteger(state.completedItems));
@@ -1063,7 +912,7 @@ test('S3 reconciliation publishes concise bounded progress and clears it at comp
   }
   assert.doesNotMatch(
     JSON.stringify(syncingStates),
-    /s3\.example|example-bucket|private-note-id|private content|progress-push-revision/,
+    /s3\.example|example-bucket|private-host-id|Private Host|progress-push-revision/,
   );
 
   const finalState = work.runtime.getSyncState();
@@ -1073,36 +922,9 @@ test('S3 reconciliation publishes concise bounded progress and clears it at comp
   assert.equal('totalItems' in finalState, false);
 });
 
-test('S3 pull progress counts every cloud Note and tree before applying data', async (t) => {
+test('v4 reconciliation publishes only a Hosts and Proxy manifest plus its conditional head', async (t) => {
   const s3 = new MemoryS3();
-  const entries = [
-    { note: note('remote-a', 'A'), objectId: 'remote-object-a' },
-    { note: note('remote-b', 'B'), objectId: 'remote-object-b' },
-  ];
-  seedGeneratedV4Manifest(s3, entries);
-  const remote = generatedNoteFetch(s3, entries);
-  const work = await createRuntime(t, {
-    clientId: 'progress-pull',
-    data: sharedData(),
-    fetchImpl: remote.fetch,
-  });
-
-  const result = await work.runtime.syncAllDataToS3();
-  assert.equal(result.action, 'pulled');
-  const readStates = work.syncStates.filter((state) => state.phase === 'reading-cloud');
-  assert.deepEqual(
-    readStates.map((state) => [state.completedItems, state.totalItems]),
-    [[0, 3], [1, 3], [2, 3], [3, 3]],
-  );
-  assert.ok(work.syncStates.some((state) => state.phase === 'merging'));
-  assert.ok(work.syncStates.some((state) => state.phase === 'applying'));
-  assert.equal(work.syncStates.at(-1).status, 'synced');
-  assert.equal('phase' in work.syncStates.at(-1), false);
-});
-
-test('v4 reconcile uploads each Note and the tree independently before its manifest and conditional head', async (t) => {
-  const s3 = new MemoryS3();
-  const data = sharedData([note('note-1', '# deploy')]);
+  const data = sharedData([host('host-1', 'Private Settings')]);
   const { runtime, userDataPath } = await createRuntime(t, {
     clientId: 'home',
     data,
@@ -1113,367 +935,36 @@ test('v4 reconcile uploads each Note and the tree independently before its manif
   assert.equal(result.action, 'pushed');
   assert.equal(result.revision, 'home-revision-1');
   assert.ok(result.byteLength > 0);
-  assert.ok(s3.objects.has(buildS3V4NoteObjectUrl(ENDPOINT, BUCKET, 'home-note-1')));
   assert.ok(s3.objects.has(buildS3V4ManifestObjectUrl(ENDPOINT, BUCKET, result.revision)));
   assert.ok(s3.objects.has(buildS3V4HeadObjectUrl(ENDPOINT, BUCKET)));
-  assert.ok(s3.objects.has(buildS3V4NotesTreeObjectUrl(ENDPOINT, BUCKET, 'home-note-2')));
-  assert.equal(s3.calls.filter((call) => call.method === 'PUT').length, 4);
-  assert.equal(s3.calls.find((call) => call.url.endsWith('/notes/home-note-1.json')).headers.get('if-none-match'), '*');
+  assert.equal(s3.calls.filter((call) => call.method === 'PUT').length, 2);
   assert.equal(s3.calls.find((call) => call.url.endsWith('/manifests/home-revision-1.json')).headers.get('if-none-match'), '*');
   assert.equal(s3.calls.find((call) => call.url.endsWith('/head.json') && call.method === 'PUT').headers.get('if-none-match'), '*');
-  assert.doesNotMatch([...s3.objects.values()].map((value) => value.body).join('\n'), /# deploy/);
+  assert.ok(s3.calls.every((call) => !/\/notes(?:-trees)?\/|notes\/database/.test(call.url)));
+
+  const manifest = decryptS3ManifestV4(
+    JSON.parse(s3.objects.get(buildS3V4ManifestObjectUrl(ENDPOINT, BUCKET, result.revision)).body),
+    SYNC_KEY,
+  );
+  assert.deepEqual(manifest.data, {
+    schemaVersion: 4,
+    hosts: data.hosts,
+    proxy: data.proxy,
+  });
+  assert.equal('notes' in manifest.data, false);
+  assert.doesNotMatch([...s3.objects.values()].map((value) => value.body).join('\n'), /Private Settings|host-password/);
 
   const persisted = await readFile(path.join(userDataPath, 's3-sync.json'), 'utf8');
-  assert.doesNotMatch(persisted, /AKIDEXAMPLE|wJalr|# deploy/);
+  assert.doesNotMatch(persisted, /AKIDEXAMPLE|wJalr|Private Settings/);
   const view = await runtime.getSettings();
   assert.equal(view.lastRevision, result.revision);
   assert.equal(view.syncState.status, 'synced');
   assert.equal(view.syncState.pending, false);
 });
 
-test('v4 reconciliation reuses unchanged Note and tree references and transfers only the edited Note object', async (t) => {
+test('a second independent client automatically pulls the shared cloud settings head', async (t) => {
   const s3 = new MemoryS3();
-  const client = await createRuntime(t, {
-    clientId: 'home',
-    data: sharedData([
-      note('note-a', 'A base'),
-      note('note-b', 'B base'),
-    ]),
-    fetchImpl: s3.fetch,
-  });
-  await client.runtime.syncAllDataToS3();
-
-  const initialNotePuts = s3.calls.filter((call) =>
-    call.method === 'PUT' && call.url.includes('/service-manager/v4/notes/')
-  );
-  assert.equal(initialNotePuts.length, 2);
-
-  client.state.data = sharedData([
-    note('note-a', 'A edited', T1),
-    note('note-b', 'B base'),
-  ]);
-  const result = await client.runtime.syncAllDataToS3();
-  assert.equal(result.action, 'pushed');
-
-  const notePuts = s3.calls.filter((call) =>
-    call.method === 'PUT' && call.url.includes('/service-manager/v4/notes/')
-  );
-  assert.equal(notePuts.length, 3, 'only one new immutable Note object should be uploaded');
-  assert.match(notePuts.at(-1).url, /\/notes\/home-note-4\.json$/);
-  assert.equal(
-    s3.calls.filter((call) => call.method === 'GET' && call.url.includes('/service-manager/v4/notes/')).length,
-    1,
-    'only the edited Note needs its previous cloud body for the three-way merge',
-  );
-});
-
-test('automatic Note edits publish only the coalesced Note delta after the startup baseline', async (t) => {
-  const s3 = new MemoryS3();
-  let fullSnapshotReads = 0;
-  const incrementalIntents = [];
-  const client = await createRuntime(t, {
-    clientId: 'incremental-note-client',
-    data: sharedData([
-      note('note-a', 'A base'),
-      note('note-b', 'B base'),
-    ]),
-    fetchImpl: s3.fetch,
-    onSnapshotProvider: () => { fullSnapshotReads += 1; },
-    notesIncrementalProvider: async ({ intent, state }) => {
-      incrementalIntents.push(intent);
-      const requested = new Set([...intent.upsertIds, ...intent.deleteIds]);
-      return {
-        notes: clone(state.data.notes.notes.filter((candidate) => requested.has(candidate.id))),
-        tombstones: clone(state.data.notes.tombstones.filter((candidate) => requested.has(candidate.id))),
-        ...(intent.includeTree ? { notesTree: clone(state.data.notes.tree) } : {}),
-      };
-    },
-  });
-  await client.runtime.syncAllDataToS3();
-  assert.equal(fullSnapshotReads, 1);
-  const getsBefore = s3.calls.filter((call) => call.method === 'GET').length;
-  const notePutsBefore = s3.calls.filter((call) =>
-    call.method === 'PUT' && call.url.includes('/service-manager/v4/notes/')
-  ).length;
-  const treePutsBefore = s3.calls.filter((call) =>
-    call.method === 'PUT' && call.url.includes('/service-manager/v4/notes-trees/')
-  ).length;
-
-  client.state.data = sharedData([
-    note('note-a', 'A first edit', T1),
-    note('note-b', 'B base'),
-  ]);
-  client.runtime.markLocalChange({ kind: 'notes', upsertIds: ['note-a'] });
-  client.state.data = sharedData([
-    note('note-a', 'A latest edit', T2),
-    note('note-b', 'B base'),
-  ]);
-  client.runtime.markLocalChange({ kind: 'notes', upsertIds: ['note-a'] });
-  await waitFor(() => client.runtime.getSyncState().pending, 'the Note edit was not marked pending');
-  const result = await client.runtime.requestSync(true, false);
-
-  assert.equal(result.action, 'pushed');
-  assert.equal(fullSnapshotReads, 1, 'an ordinary Note save must not collect the complete app snapshot');
-  assert.deepEqual(incrementalIntents, [{
-    upsertIds: ['note-a'],
-    deleteIds: [],
-    includeTree: false,
-  }]);
-  assert.equal(
-    s3.calls.filter((call) => call.method === 'GET').length,
-    getsBefore,
-    'the startup head and manifest baseline must be reused without another cloud read',
-  );
-  assert.equal(s3.calls.filter((call) =>
-    call.method === 'PUT' && call.url.includes('/service-manager/v4/notes/')
-  ).length, notePutsBefore + 1);
-  assert.equal(s3.calls.filter((call) =>
-    call.method === 'PUT' && call.url.includes('/service-manager/v4/notes-trees/')
-  ).length, treePutsBefore, 'content-only edits must reuse the existing tree reference');
-});
-
-test('automatic Note deletion publishes its tombstone and changed tree without a full snapshot', async (t) => {
-  const s3 = new MemoryS3();
-  let fullSnapshotReads = 0;
-  const incrementalIntents = [];
-  const remaining = note('note-a', 'A base');
-  const client = await createRuntime(t, {
-    clientId: 'incremental-delete-client',
-    data: sharedData([remaining, note('note-b', 'B base')]),
-    fetchImpl: s3.fetch,
-    onSnapshotProvider: () => { fullSnapshotReads += 1; },
-    notesIncrementalProvider: async ({ intent, state }) => {
-      incrementalIntents.push(intent);
-      const requested = new Set([...intent.upsertIds, ...intent.deleteIds]);
-      return {
-        notes: clone(state.data.notes.notes.filter((candidate) => requested.has(candidate.id))),
-        tombstones: clone(state.data.notes.tombstones.filter((candidate) => requested.has(candidate.id))),
-        ...(intent.includeTree ? { notesTree: clone(state.data.notes.tree) } : {}),
-      };
-    },
-  });
-  await client.runtime.syncAllDataToS3();
-  const notePutsBefore = s3.calls.filter((call) =>
-    call.method === 'PUT' && call.url.includes('/service-manager/v4/notes/')
-  ).length;
-  const treePutsBefore = s3.calls.filter((call) =>
-    call.method === 'PUT' && call.url.includes('/service-manager/v4/notes-trees/')
-  ).length;
-
-  client.state.data = sharedData(
-    [remaining],
-    [],
-    [{ id: 'note-b', deletedAt: T2 }],
-  );
-  client.runtime.markLocalChange({
-    kind: 'notes',
-    deleteIds: ['note-b'],
-    treeChanged: true,
-  });
-  await waitFor(() => client.runtime.getSyncState().pending, 'the Note deletion was not marked pending');
-  assert.equal((await client.runtime.requestSync(true, false)).action, 'pushed');
-
-  assert.equal(fullSnapshotReads, 1);
-  assert.deepEqual(incrementalIntents, [{
-    upsertIds: [],
-    deleteIds: ['note-b'],
-    includeTree: true,
-  }]);
-  assert.equal(s3.calls.filter((call) =>
-    call.method === 'PUT' && call.url.includes('/service-manager/v4/notes/')
-  ).length, notePutsBefore, 'deletion must not upload an active Note object');
-  assert.equal(s3.calls.filter((call) =>
-    call.method === 'PUT' && call.url.includes('/service-manager/v4/notes-trees/')
-  ).length, treePutsBefore + 1);
-});
-
-test('a stale incremental head falls back to the complete merge without losing the pending Note', async (t) => {
-  const s3 = new MemoryS3();
-  const base = sharedData([
-    note('note-a', 'A base'),
-    note('note-b', 'B base'),
-  ]);
-  let fullSnapshotReads = 0;
-  const home = await createRuntime(t, {
-    clientId: 'incremental-fallback-home',
-    data: base,
-    fetchImpl: s3.fetch,
-    onSnapshotProvider: () => { fullSnapshotReads += 1; },
-    notesIncrementalProvider: async ({ intent, state }) => {
-      const requested = new Set([...intent.upsertIds, ...intent.deleteIds]);
-      return {
-        notes: clone(state.data.notes.notes.filter((candidate) => requested.has(candidate.id))),
-        tombstones: clone(state.data.notes.tombstones.filter((candidate) => requested.has(candidate.id))),
-        ...(intent.includeTree ? { notesTree: clone(state.data.notes.tree) } : {}),
-      };
-    },
-  });
-  const other = await createRuntime(t, {
-    clientId: 'incremental-fallback-other',
-    data: sharedData(),
-    fetchImpl: s3.fetch,
-  });
-  await home.runtime.syncAllDataToS3();
-  await other.runtime.syncAllDataToS3();
-  other.state.data = sharedData([
-    note('note-a', 'A base'),
-    note('note-b', 'B remote edit', T1),
-  ]);
-  await other.runtime.syncAllDataToS3();
-
-  home.state.data = sharedData([
-    note('note-a', 'A local edit', T2),
-    note('note-b', 'B base'),
-  ]);
-  home.runtime.markLocalChange({ kind: 'notes', upsertIds: ['note-a'] });
-  await waitFor(() => home.runtime.getSyncState().pending, 'the stale incremental edit was not marked pending');
-  const result = await home.runtime.requestSync(true, false);
-
-  assert.equal(result.action, 'pushed');
-  assert.equal(
-    fullSnapshotReads,
-    3,
-    'the conditional-head conflict must collect the fallback snapshot and fence the cloud apply',
-  );
-  assert.equal(
-    home.state.data.notes.notes.find((candidate) => candidate.id === 'note-a').content,
-    'A local edit',
-  );
-  assert.equal(
-    home.state.data.notes.notes.find((candidate) => candidate.id === 'note-b').content,
-    'B remote edit',
-  );
-});
-
-test('v4 uploads a changed Notes tree without rewriting unchanged Note objects', async (t) => {
-  const s3 = new MemoryS3();
-  const notes = [note('parent', 'Parent'), note('child', 'Child')];
-  const client = await createRuntime(t, {
-    clientId: 'tree-client',
-    data: sharedData(notes),
-    fetchImpl: s3.fetch,
-  });
-  await client.runtime.syncAllDataToS3();
-  const notePutsBefore = s3.calls.filter((call) =>
-    call.method === 'PUT' && call.url.includes('/service-manager/v4/notes/')
-  ).length;
-  const treePutsBefore = s3.calls.filter((call) =>
-    call.method === 'PUT' && call.url.includes('/service-manager/v4/notes-trees/')
-  ).length;
-
-  client.state.data = sharedData(notes, [], [], {
-    schemaVersion: 1,
-    nodes: [
-      { noteId: 'parent', parentId: null, order: 1024 },
-      { noteId: 'child', parentId: 'parent', order: 1024 },
-    ],
-  });
-  assert.equal((await client.runtime.syncAllDataToS3()).action, 'pushed');
-
-  assert.equal(s3.calls.filter((call) =>
-    call.method === 'PUT' && call.url.includes('/service-manager/v4/notes/')
-  ).length, notePutsBefore);
-  assert.equal(s3.calls.filter((call) =>
-    call.method === 'PUT' && call.url.includes('/service-manager/v4/notes-trees/')
-  ).length, treePutsBefore + 1);
-});
-
-test('v4 pull downloads only the one remotely changed Note object', async (t) => {
-  const s3 = new MemoryS3();
-  const base = sharedData([
-    note('note-a', 'A base'),
-    note('note-b', 'B base'),
-    note('note-c', 'C base'),
-  ]);
-  const home = await createRuntime(t, { clientId: 'home', data: base, fetchImpl: s3.fetch });
-  const work = await createRuntime(t, { clientId: 'work', data: sharedData(), fetchImpl: s3.fetch });
-  await home.runtime.syncAllDataToS3();
-  await work.runtime.syncAllDataToS3();
-
-  home.state.data = sharedData([
-    note('note-a', 'A changed remotely', T1),
-    note('note-b', 'B base'),
-    note('note-c', 'C base'),
-  ]);
-  await home.runtime.syncAllDataToS3();
-  const getsBeforePull = s3.calls.filter((call) =>
-    call.method === 'GET' && call.url.includes('/service-manager/v4/notes/')
-  ).length;
-
-  const result = await work.runtime.syncAllDataToS3();
-  const pullNoteGets = s3.calls.filter((call) =>
-    call.method === 'GET' && call.url.includes('/service-manager/v4/notes/')
-  ).length - getsBeforePull;
-  assert.equal(result.action, 'pulled');
-  assert.equal(pullNoteGets, 1, 'unchanged local Note bodies must satisfy their immutable cloud references');
-  assert.deepEqual(
-    work.state.data.notes.notes.map((item) => [item.id, item.content]),
-    [['note-a', 'A changed remotely'], ['note-b', 'B base'], ['note-c', 'C base']],
-  );
-});
-
-test('v4 materialization stops before downloading all Notes after the 50 MiB aggregate budget is exceeded', async (t) => {
-  const s3 = new MemoryS3();
-  // NUL occupies one JavaScript character but six JSON bytes ("\\u0000").
-  // Every Note shares the same string allocation; encrypted bodies are
-  // generated only when requested, so this exercises the wire-size budget
-  // without retaining a large fixture in memory.
-  const escapedContent = '\0'.repeat(200_000);
-  const entries = Array.from({ length: 56 }, (_, index) => ({
-    objectId: `oversized-object-${index}`,
-    note: note(`oversized-note-${index}`, escapedContent),
-  }));
-  seedGeneratedV4Manifest(s3, entries);
-  const generated = generatedNoteFetch(s3, entries);
-  const client = await createRuntime(t, {
-    clientId: 'bounded-reader',
-    data: sharedData(),
-    fetchImpl: generated.fetch,
-  });
-
-  await assert.rejects(
-    client.runtime.syncAllDataToS3(),
-    /application data snapshot is too large to sync/,
-  );
-  await new Promise((resolve) => setTimeout(resolve, 100));
-
-  const oneNoteBytes = Buffer.byteLength(JSON.stringify(entries[0].note), 'utf8');
-  const notesWithinBudget = Math.floor((50 * 1024 * 1024) / oneNoteBytes);
-  assert.ok(
-    generated.stats.noteGets <= notesWithinBudget + 4,
-    `expected at most one four-request in-flight window past the byte budget, got ${generated.stats.noteGets}`,
-  );
-  assert.ok(generated.stats.noteGets < entries.length, 'the remaining manifest references must not be fetched');
-});
-
-test('v4 materialization stops dispatching work after the first missing Note object', async (t) => {
-  const s3 = new MemoryS3();
-  const entries = Array.from({ length: 24 }, (_, index) => ({
-    objectId: `missing-batch-object-${index}`,
-    note: note(`missing-batch-note-${index}`, `body ${index}`),
-  }));
-  seedGeneratedV4Manifest(s3, entries);
-  const generated = generatedNoteFetch(s3, entries, new Set([entries[0].objectId]));
-  const client = await createRuntime(t, {
-    clientId: 'missing-reader',
-    data: sharedData(),
-    fetchImpl: generated.fetch,
-  });
-
-  await assert.rejects(
-    client.runtime.syncAllDataToS3(),
-    /manifest points to a missing Note object/,
-  );
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.ok(
-    generated.stats.noteGets <= 4,
-    `only the initial concurrency window may start, got ${generated.stats.noteGets} Note GETs`,
-  );
-});
-
-test('a second independent client automatically pulls the shared cloud head', async (t) => {
-  const s3 = new MemoryS3();
-  const cloudData = sharedData([note('cloud-note', 'created at home')]);
+  const cloudData = sharedData([host('cloud-host', 'Created At Home')]);
   const home = await createRuntime(t, {
     clientId: 'home',
     data: cloudData,
@@ -1492,8 +983,8 @@ test('a second independent client automatically pulls the shared cloud head', as
     'the second client did not automatically finish pulling cloud data',
   );
 
-  assert.deepEqual(work.state.data.notes.notes, cloudData.notes.notes);
-  assert.deepEqual(work.state.data.notes.tree, cloudData.notes.tree);
+  assert.deepEqual(work.state.data.hosts, cloudData.hosts);
+  assert.deepEqual(work.state.data.proxy, cloudData.proxy);
   assert.equal(work.runtime.getSyncState().status, 'synced');
   assert.equal(work.runtime.getSyncState().lastRevision, 'home-revision-1');
 });
@@ -1502,7 +993,7 @@ test('startup S3 state blocks through the initial reconcile and settles after re
   const s3 = new MemoryS3();
   const client = await createRuntime(t, {
     clientId: 'startup-state',
-    data: sharedData([note('startup-note', 'startup')]),
+    data: sharedData([host('startup-host', 'Startup Host')]),
     fetchImpl: s3.fetch,
   });
 
@@ -1555,11 +1046,11 @@ test('startup S3 state immediately releases an application without configured sy
   assert.deepEqual(startupStates.map((state) => state.status), ['ready']);
 });
 
-test('two clients keep syncing after one rotates only its S3 AK and SK', async (t) => {
+test('two clients keep syncing settings after one rotates only its S3 AK and SK', async (t) => {
   const s3 = new MemoryS3();
   const home = await createRuntime(t, {
     clientId: 'home-key-rotation',
-    data: sharedData([note('shared-key-note', 'before rotation')]),
+    data: sharedData([host('shared-host', 'Before Rotation')]),
     fetchImpl: s3.fetch,
   });
   const work = await createRuntime(t, {
@@ -1578,10 +1069,10 @@ test('two clients keep syncing after one rotates only its S3 AK and SK', async (
   assert.equal((await work.runtime.getSettings()).lastRevision, baseRevision);
   assert.equal((await work.runtime.revealS3SyncCredentials()).syncEncryptionKey, SYNC_KEY);
 
-  home.state.data = sharedData([note('shared-key-note', 'after rotation', T1)]);
+  home.state.data = sharedData([host('shared-host', 'After Rotation')]);
   await home.runtime.syncAllDataToS3();
   assert.equal((await work.runtime.syncAllDataToS3()).action, 'pulled');
-  assert.equal(work.state.data.notes.notes[0].content, 'after rotation');
+  assert.equal(work.state.data.hosts.items[0].name, 'After Rotation');
   await Promise.all([home.runtime.shutdown(), work.runtime.shutdown()]);
 });
 
@@ -1589,7 +1080,7 @@ test('a client with a different Sync Encryption Key fails closed without replaci
   const s3 = new MemoryS3();
   const home = await createRuntime(t, {
     clientId: 'correct-key-client',
-    data: sharedData([note('cloud-key-note', 'must survive')]),
+    data: sharedData([host('cloud-host', 'Must Survive')]),
     fetchImpl: s3.fetch,
   });
   await home.runtime.syncAllDataToS3();
@@ -1598,7 +1089,7 @@ test('a client with a different Sync Encryption Key fails closed without replaci
   const wrongKey = Buffer.alloc(32, 0x7f).toString('base64url');
   const work = await createRuntime(t, {
     clientId: 'wrong-key-client',
-    data: sharedData([note('local-key-note', 'must not overwrite')]),
+    data: sharedData([host('local-host', 'Must Not Overwrite')]),
     fetchImpl: s3.fetch,
     persistedSettings: {
       encryptedSyncEncryptionKey: protector.encryptString(wrongKey).toString('base64'),
@@ -1614,7 +1105,7 @@ test('a client with a different Sync Encryption Key fails closed without replaci
 
 test('an explicit Sync Key repairs unreadable current and previous safeStorage values without losing the merge base', async (t) => {
   const s3 = new MemoryS3();
-  const data = sharedData([note('repair-key-note', 'cloud remains canonical')]);
+  const data = sharedData([host('repair-key-host', 'Cloud Remains Canonical')]);
   const home = await createRuntime(t, {
     clientId: 'repair-key-home',
     data,
@@ -1668,11 +1159,11 @@ test('an explicit Sync Key repairs unreadable current and previous safeStorage v
   await Promise.all([home.runtime.shutdown(), repaired.runtime.shutdown(), wrong.runtime.shutdown()]);
 });
 
-test('an intentional Sync Encryption Key change retains the previous key until all live objects are rewritten', async (t) => {
+test('an intentional Sync Encryption Key change rewrites only the settings manifest and retires the previous key', async (t) => {
   const s3 = new MemoryS3();
   const client = await createRuntime(t, {
     clientId: 'encryption-key-rotation',
-    data: sharedData([note('rotation-note', 'rotate me')]),
+    data: sharedData([host('rotation-host', 'Rotate Settings')]),
     fetchImpl: s3.fetch,
   });
   await client.runtime.syncAllDataToS3();
@@ -1681,6 +1172,7 @@ test('an intentional Sync Encryption Key change retains the previous key until a
   let persisted = JSON.parse(await readFile(path.join(client.userDataPath, 's3-sync.json'), 'utf8'));
   assert.equal(typeof persisted.encryptedPreviousSyncEncryptionKey, 'string');
 
+  s3.calls.length = 0;
   const result = await client.runtime.syncAllDataToS3();
   assert.equal(result.action, 'pushed');
   const head = JSON.parse(s3.head.body);
@@ -1689,198 +1181,33 @@ test('an intentional Sync Encryption Key change retains the previous key until a
     s3.objects.get(buildS3V4ManifestObjectUrl(ENDPOINT, BUCKET, result.revision)).body,
   );
   assert.equal(manifestEnvelope.encryption.keyId, getS3SyncEncryptionKeyId(rotatedKey));
+  const manifest = decryptS3ManifestV4(manifestEnvelope, rotatedKey);
+  assert.deepEqual(manifest.data.hosts, client.state.data.hosts);
+  assert.deepEqual(manifest.data.proxy, client.state.data.proxy);
+  assert.equal('notes' in manifest.data, false);
+  assert.ok(s3.calls.every((call) => !/\/notes(?:-trees)?\/|notes\/database/.test(call.url)));
   persisted = JSON.parse(await readFile(path.join(client.userDataPath, 's3-sync.json'), 'utf8'));
   assert.equal('encryptedPreviousSyncEncryptionKey' in persisted, false);
   assert.equal((await client.runtime.revealS3SyncCredentials()).syncEncryptionKey, rotatedKey);
   await client.runtime.shutdown();
 });
 
-test('a manifest cannot mix Note references encrypted under another key identity', async (t) => {
+test('a late settings edit fences cloud apply and is reconciled before advancing the local base', async (t) => {
   const s3 = new MemoryS3();
-  const mixedNote = note('mixed-note', 'mixed encryption must fail');
-  const objectId = 'mixed-note-object';
-  const noteBody = serializedRemoteNote({ objectId, note: mixedNote });
-  s3.objects.set(buildS3V4NoteObjectUrl(ENDPOINT, BUCKET, objectId), {
-    body: noteBody,
-    etag: '"mixed-note"',
-  });
-  const tree = seedRemoteNotesTree(s3, [mixedNote.id], 'mixed-notes-tree');
-  const manifest = createServiceManagerSyncManifestV4({
-    schemaVersion: 4,
-    hosts: { schemaVersion: 1, items: [] },
-    notes: {
-      schemaVersion: 4,
-      items: [{
-        id: mixedNote.id,
-        objectId,
-        sha256: hashS3V4Object(noteBody),
-        contentHash: hashS3V4NoteContent(mixedNote),
-        encryptionKeyId: getS3SyncEncryptionKeyId(Buffer.alloc(32, 0x7e).toString('base64url')),
-      }],
-      tombstones: [],
-      tree,
-    },
-    proxy: { schemaVersion: 1, settings: { mode: 'rule', customRules: [] } },
-  }, {
-    appVersion: '0.3.19',
-    revision: 'mixed-encryption-revision',
-    clientId: 'malformed-client',
-    createdAt: T0,
-  });
-  const manifestBody = serializeEncryptedS3ObjectV4(encryptS3ManifestV4(
-    manifest,
-    SYNC_KEY,
-    (size) => Buffer.alloc(size, size),
-  ));
-  s3.objects.set(buildS3V4ManifestObjectUrl(ENDPOINT, BUCKET, manifest.revision), {
-    body: manifestBody,
-    etag: '"mixed-manifest"',
-  });
-  s3.objects.set(buildS3V4HeadObjectUrl(ENDPOINT, BUCKET), {
-    body: JSON.stringify(createS3SyncHeadV4(
-      manifest,
-      hashS3V4Object(manifestBody),
-      getS3SyncEncryptionKeyId(SYNC_KEY),
-    )),
-    etag: '"mixed-head"',
-  });
-  const client = await createRuntime(t, {
-    clientId: 'mixed-reader',
-    data: sharedData([mixedNote]),
-    fetchImpl: s3.fetch,
-  });
-
-  await assert.rejects(client.runtime.syncAllDataToS3(), /mixes Note objects encrypted with a different key/);
-  assert.equal(
-    s3.calls.filter((call) => call.method === 'GET' && call.url.includes('/notes/')).length,
-    0,
-    'reference identity validation must run even when the local Note body matches',
-  );
-});
-
-test('a manifest cannot reference a Notes tree encrypted under another key identity', async (t) => {
-  const s3 = new MemoryS3();
-  const wrongKey = Buffer.alloc(32, 0x7d).toString('base64url');
-  const tree = seedRemoteNotesTree(s3, [], 'mixed-key-tree', wrongKey);
-  const manifest = createServiceManagerSyncManifestV4({
-    schemaVersion: 4,
-    hosts: { schemaVersion: 1, items: [] },
-    notes: { schemaVersion: 4, items: [], tombstones: [], tree },
-    proxy: { schemaVersion: 1, settings: { mode: 'rule', customRules: [] } },
-  }, {
-    appVersion: '0.3.19',
-    revision: 'mixed-tree-encryption-revision',
-    clientId: 'malformed-tree-client',
-    createdAt: T0,
-  });
-  const manifestBody = serializeEncryptedS3ObjectV4(encryptS3ManifestV4(
-    manifest,
-    SYNC_KEY,
-    (size) => Buffer.alloc(size, size),
-  ));
-  s3.objects.set(buildS3V4ManifestObjectUrl(ENDPOINT, BUCKET, manifest.revision), {
-    body: manifestBody,
-    etag: '"mixed-tree-manifest"',
-  });
-  s3.objects.set(buildS3V4HeadObjectUrl(ENDPOINT, BUCKET), {
-    body: JSON.stringify(createS3SyncHeadV4(
-      manifest,
-      hashS3V4Object(manifestBody),
-      getS3SyncEncryptionKeyId(SYNC_KEY),
-    )),
-    etag: '"mixed-tree-head"',
-  });
-  const client = await createRuntime(t, {
-    clientId: 'mixed-tree-reader',
-    data: sharedData(),
-    fetchImpl: s3.fetch,
-  });
-
-  await assert.rejects(
-    client.runtime.syncAllDataToS3(),
-    /Notes tree encrypted with a different key/,
-  );
-  assert.equal(s3.calls.filter((call) => call.url.includes('/notes-trees/')).length, 0);
-});
-
-test('a late local edit fences cloud apply and is reconciled before advancing the local base', async (t) => {
-  const s3 = new MemoryS3();
-  const home = await createRuntime(t, {
-    clientId: 'home',
-    data: sharedData([note('cloud-note', 'cloud body')]),
-    fetchImpl: s3.fetch,
-  });
-  await home.runtime.syncAllDataToS3();
-
-  const userDataPath = await temporaryDirectory(t);
-  await writeConfiguredSettings(userDataPath, 'work');
-  const state = { data: sharedData(), applyAttempts: 0 };
-  const runtime = new S3SyncRuntime({
-    userDataPath,
-    appVersion: '0.3.19',
-    credentialProtector: fakeProtector(),
-    snapshotProvider: async () => clone(state.data),
-    snapshotApplier: async (data, expectedLocal) => {
-      state.applyAttempts += 1;
-      if (state.applyAttempts === 1) {
-        assert.deepEqual(expectedLocal, sharedData());
-        state.data = sharedData([note('late-note', 'typed during apply', T1)]);
-        return false;
-      }
-      state.data = clone(data);
-      return true;
-    },
-    fetchImpl: s3.fetch,
-    now: () => new Date(T2),
-    createRevision: createRevisionFactory('work'),
-    createClientId: () => 'work',
-    createRandomBytes: (size) => Buffer.alloc(size, size),
-  });
-  t.after(() => runtime.shutdown());
-
-  const result = await runtime.syncAllDataToS3();
-  assert.equal(result.action, 'pushed');
-  assert.equal(state.applyAttempts, 2);
-  assert.deepEqual(
-    state.data.notes.notes.map((item) => [item.id, item.content]),
-    [['cloud-note', 'cloud body'], ['late-note', 'typed during apply']],
-  );
-  assert.equal(runtime.getSyncState().lastRevision, result.revision);
-});
-
-test('a late unrelated edit does not duplicate a published same-Note Conflict on retry', async (t) => {
-  const s3 = new MemoryS3();
-  const parent = note('parent-note', 'parent');
-  const baseTree = {
-    schemaVersion: 1,
-    nodes: [
-      { noteId: parent.id, parentId: null, order: 1024 },
-      { noteId: 'shared-note', parentId: parent.id, order: 1024 },
-    ],
-  };
-  const base = sharedData([parent, note('shared-note', 'base')], [], [], baseTree);
+  const base = sharedData([host('shared-host', 'Base Host')]);
   const home = await createRuntime(t, { clientId: 'home', data: base, fetchImpl: s3.fetch });
+  let applyAttempts = 0;
   let rejectNextApply = false;
   const work = await createRuntime(t, {
     clientId: 'work',
     data: sharedData(),
     fetchImpl: s3.fetch,
-    now: () => new Date(T2),
     snapshotApplier: async ({ data, expectedLocal, state }) => {
+      applyAttempts += 1;
       if (rejectNextApply) {
         rejectNextApply = false;
-        assert.equal(expectedLocal.notes.notes.find((item) => item.id === 'shared-note').content, 'work edit');
-        state.data = sharedData([
-          parent,
-          note('shared-note', 'work edit', T1),
-          note('late-note', 'typed during apply', T2),
-        ], [], [], {
-          schemaVersion: 1,
-          nodes: [
-            ...baseTree.nodes,
-            { noteId: 'late-note', parentId: null, order: 2048 },
-          ],
-        });
+        assert.deepEqual(expectedLocal, base);
+        state.data = sharedData([host('shared-host', 'Base Host')], { mode: 'global' });
         return false;
       }
       state.data = clone(data);
@@ -1891,314 +1218,29 @@ test('a late unrelated edit does not duplicate a published same-Note Conflict on
   await home.runtime.syncAllDataToS3();
   await work.runtime.syncAllDataToS3();
 
-  home.state.data = sharedData([parent, note('shared-note', 'home edit', T1)], [], [], baseTree);
+  home.state.data = sharedData([host('shared-host', 'Cloud Host')]);
   await home.runtime.syncAllDataToS3();
-  work.state.data = sharedData([parent, note('shared-note', 'work edit', T1)], [], [], baseTree);
   rejectNextApply = true;
 
   const result = await work.runtime.syncAllDataToS3();
-  assert.equal(result.action, 'conflict');
-  assert.equal(work.state.data.notes.notes.find((item) => item.id === 'shared-note').content, 'home edit');
-  assert.equal(work.state.data.notes.notes.find((item) => item.id === 'late-note').content, 'typed during apply');
-  const conflicts = work.state.data.notes.notes.filter((item) => item.tags.includes('Conflict'));
-  assert.equal(conflicts.length, 1);
-  assert.equal(conflicts[0].content, 'work edit');
-  assert.match(conflicts[0].id, /^s3-conflict-[A-Za-z0-9_-]{43}$/);
-  assert.doesNotMatch(conflicts[0].id, /work|edit|shared-note/);
-  assert.equal(
-    work.state.data.notes.tree.nodes.find((item) => item.noteId === conflicts[0].id).parentId,
-    parent.id,
-  );
-
-  await home.runtime.syncAllDataToS3();
-  assert.equal(home.state.data.notes.notes.filter((item) => item.tags.includes('Conflict')).length, 1);
-  assert.equal(
-    home.state.data.notes.tree.nodes.find((item) => item.noteId === conflicts[0].id).parentId,
-    parent.id,
-  );
-});
-
-test('a second loser Note version during fenced apply keeps one Conflict for each distinct version', async (t) => {
-  const s3 = new MemoryS3();
-  const base = sharedData([note('shared-note', 'base')]);
-  const home = await createRuntime(t, { clientId: 'home', data: base, fetchImpl: s3.fetch });
-  let rejectNextApply = false;
-  const work = await createRuntime(t, {
-    clientId: 'work',
-    data: sharedData(),
-    fetchImpl: s3.fetch,
-    now: () => new Date(T2),
-    snapshotApplier: async ({ data, state }) => {
-      if (rejectNextApply) {
-        rejectNextApply = false;
-        state.data = sharedData([note('shared-note', 'work edit second', T2)]);
-        return false;
-      }
-      state.data = clone(data);
-      state.applied.push(clone(data));
-      return true;
-    },
-  });
-  await home.runtime.syncAllDataToS3();
-  await work.runtime.syncAllDataToS3();
-
-  home.state.data = sharedData([note('shared-note', 'home edit', T1)]);
-  await home.runtime.syncAllDataToS3();
-  work.state.data = sharedData([note('shared-note', 'work edit first', T1)]);
-  rejectNextApply = true;
-
-  const result = await work.runtime.syncAllDataToS3();
-  assert.equal(result.action, 'conflict');
-  const conflicts = work.state.data.notes.notes.filter((item) => item.tags.includes('Conflict'));
-  assert.equal(conflicts.length, 2);
-  assert.deepEqual(conflicts.map((item) => item.content).sort(), ['work edit first', 'work edit second']);
-  assert.equal(new Set(conflicts.map((item) => item.id)).size, 2);
-
-  await home.runtime.syncAllDataToS3();
-  assert.deepEqual(
-    home.state.data.notes.notes
-      .filter((item) => item.tags.includes('Conflict'))
-      .map((item) => item.content)
-      .sort(),
-    ['work edit first', 'work edit second'],
-  );
-});
-
-test('typing through fenced applies after an uncommitted self-publish spawns no conflict Notes', async (t) => {
-  const s3 = new MemoryS3();
-  const first = await createRuntime(t, {
-    clientId: 'typing-client',
-    data: sharedData([
-      note('typed-note', 'a'),
-      note('other-note', 'other body'),
-    ]),
-    fetchImpl: s3.fetch,
-  });
-  await first.runtime.syncAllDataToS3();
-
-  // Same installation identity, but the committed revision marker is missing
-  // (for example, the app exited between the publish and the commit). The
-  // local data keeps editing the first Note while still missing the second.
-  const userDataPath = await temporaryDirectory(t);
-  await writeConfiguredSettings(userDataPath, 'typing-client');
-  const state = {
-    data: sharedData([note('typed-note', 'ab', T1)]),
-    applyAttempts: 0,
-  };
-  const runtime = new S3SyncRuntime({
-    userDataPath,
-    appVersion: '0.3.19',
-    credentialProtector: fakeProtector(),
-    snapshotProvider: async () => clone(state.data),
-    snapshotApplier: async (data, expectedLocal) => {
-      state.applyAttempts += 1;
-      if (state.applyAttempts === 1) {
-        assert.equal(
-          expectedLocal.notes.notes.find((item) => item.id === 'typed-note').content,
-          'ab',
-        );
-        // The user keeps typing while the apply is fenced.
-        state.data = sharedData([
-          note('typed-note', 'abc', T1),
-          note('other-note', 'other body'),
-        ]);
-        return false;
-      }
-      state.data = clone(data);
-      return true;
-    },
-    fetchImpl: s3.fetch,
-    now: () => new Date(T2),
-    createRevision: createRevisionFactory('typing-resumed'),
-    createObjectId: createObjectIdFactory('typing-resumed'),
-    createClientId: () => 'typing-client',
-    createRandomBytes: (size) => Buffer.alloc(size, size),
-  });
-  t.after(() => runtime.shutdown());
-
-  const result = await runtime.syncAllDataToS3();
   assert.equal(result.action, 'pushed');
-  assert.equal(state.applyAttempts, 1);
-  assert.equal(
-    state.data.notes.notes.filter((item) => item.tags.includes('Conflict')).length,
-    0,
-    'keystroke snapshots must not become conflict Notes',
-  );
-  assert.deepEqual(
-    state.data.notes.notes.map((item) => [item.id, item.content]).sort(),
-    [['other-note', 'other body'], ['typed-note', 'abc']],
-  );
-  assert.equal(runtime.getSyncState().lastRevision, result.revision);
-});
-
-test('v4 reconcile automatically merges edits to different Notes from two clients', async (t) => {
-  const s3 = new MemoryS3();
-  const base = sharedData([
-    note('note-a', 'A base'),
-    note('note-b', 'B base'),
-  ]);
-  const home = await createRuntime(t, { clientId: 'home', data: base, fetchImpl: s3.fetch });
-  const work = await createRuntime(t, { clientId: 'work', data: sharedData(), fetchImpl: s3.fetch });
-  await home.runtime.syncAllDataToS3();
-  assert.equal((await work.runtime.syncAllDataToS3()).action, 'pulled');
-
-  home.state.data = sharedData([
-    note('note-a', 'A changed at home', T1),
-    note('note-b', 'B base'),
-  ]);
-  assert.equal((await home.runtime.syncAllDataToS3()).action, 'pushed');
-
-  work.state.data = sharedData([
-    note('note-a', 'A base'),
-    note('note-b', 'B changed at work', T1),
-  ]);
-  assert.equal((await work.runtime.syncAllDataToS3()).action, 'pushed');
-  assert.deepEqual(
-    work.state.data.notes.notes.map((item) => [item.id, item.content]),
-    [['note-a', 'A changed at home'], ['note-b', 'B changed at work']],
-  );
-
-  const homePull = await home.runtime.syncAllDataToS3();
-  assert.equal(homePull.action, 'pulled');
-  assert.deepEqual(home.state.data.notes.notes, work.state.data.notes.notes);
-});
-
-test('v4 CAS retry reuses immutable Note and tree objects uploaded by the losing head writer', async (t) => {
-  const s3 = new MemoryS3();
-  const base = sharedData([
-    note('note-a', 'A base'),
-    note('note-b', 'B base'),
-  ]);
-  const home = await createRuntime(t, { clientId: 'home', data: base, fetchImpl: s3.fetch });
-  const work = await createRuntime(t, { clientId: 'work', data: sharedData(), fetchImpl: s3.fetch });
-  await home.runtime.syncAllDataToS3();
-  await work.runtime.syncAllDataToS3();
-
-  home.state.data = sharedData([
-    note('note-a', 'A changed at home', T1),
-    note('note-b', 'B base'),
-  ]);
-  work.state.data = sharedData([
-    note('note-a', 'A base'),
-    note('note-b', 'B changed at work', T1),
-  ]);
-  const putsBeforeRace = s3.calls.filter((call) =>
-    call.method === 'PUT' && call.url.includes('/service-manager/v4/notes/')
-  ).length;
-  s3.raceNextConditionalHeadWrites(2);
-  const results = await Promise.all([
-    home.runtime.syncAllDataToS3(),
-    work.runtime.syncAllDataToS3(),
-  ]);
-
-  assert.deepEqual(results.map((result) => result.action), ['pushed', 'pushed']);
-  const racedNotePuts = s3.calls.filter((call) =>
-    call.method === 'PUT' && call.url.includes('/service-manager/v4/notes/')
-  ).slice(putsBeforeRace);
-  assert.equal(
-    racedNotePuts.length,
-    2,
-    'each client uploads its changed Note once; the CAS loser must reuse that object on retry',
-  );
-  await Promise.all([
-    home.runtime.syncAllDataToS3(),
-    work.runtime.syncAllDataToS3(),
-  ]);
-  assert.deepEqual(home.state.data.notes.notes, work.state.data.notes.notes);
-});
-
-test('a synced Note deletion remains deleted when a stale client reconnects', async (t) => {
-  const s3 = new MemoryS3();
-  const base = sharedData([note('deleted-note', 'remove me')]);
-  const home = await createRuntime(t, { clientId: 'home', data: base, fetchImpl: s3.fetch });
-  const work = await createRuntime(t, { clientId: 'work', data: sharedData(), fetchImpl: s3.fetch });
-  await home.runtime.syncAllDataToS3();
-  await work.runtime.syncAllDataToS3();
-
-  home.state.data = sharedData([], [], [{ id: 'deleted-note', deletedAt: T2 }]);
-  assert.equal((await home.runtime.syncAllDataToS3()).action, 'pushed');
-  assert.equal((await work.runtime.syncAllDataToS3()).action, 'pulled');
-  assert.deepEqual(work.state.data.notes.notes, []);
-  assert.equal((await work.runtime.syncAllDataToS3()).action, 'up-to-date');
-  assert.deepEqual(work.state.data.notes.notes, []);
-});
-
-test('a client can explicitly restore a Note after synchronizing its exact tombstone', async (t) => {
-  const s3 = new MemoryS3();
-  const original = note('restored-note', 'original body');
-  const home = await createRuntime(t, { clientId: 'home', data: sharedData([original]), fetchImpl: s3.fetch });
-  const work = await createRuntime(t, { clientId: 'work', data: sharedData(), fetchImpl: s3.fetch });
-  await home.runtime.syncAllDataToS3();
-  await work.runtime.syncAllDataToS3();
-
-  const tombstone = { id: original.id, deletedAt: T2 };
-  home.state.data = sharedData([], [], [tombstone]);
-  assert.equal((await home.runtime.syncAllDataToS3()).action, 'pushed');
-  assert.equal((await work.runtime.syncAllDataToS3()).action, 'pulled');
-  assert.deepEqual(work.state.data.notes.tombstones, [tombstone]);
-
-  const restored = note(original.id, 'deliberately restored body', T2);
-  work.state.data = sharedData([restored]);
-  const restoredResult = await work.runtime.syncAllDataToS3();
-  assert.equal(restoredResult.action, 'pushed');
-  assert.deepEqual(work.state.data.notes.notes, [restored]);
-  assert.deepEqual(work.state.data.notes.tombstones, []);
-  assert.equal(work.runtime.getSyncState().conflictCount, undefined);
-
-  assert.equal((await home.runtime.syncAllDataToS3()).action, 'pulled');
-  assert.deepEqual(home.state.data.notes.notes, [restored]);
-  assert.deepEqual(home.state.data.notes.tombstones, []);
-});
-
-test('same-Note concurrent edits use CAS, keep cloud canonical, and preserve the loser as a Conflict copy', async (t) => {
-  const s3 = new MemoryS3();
-  const base = sharedData([note('shared-note', 'base')]);
-  const home = await createRuntime(t, { clientId: 'home', data: base, fetchImpl: s3.fetch, now: () => new Date(T2) });
-  const work = await createRuntime(t, { clientId: 'work', data: sharedData(), fetchImpl: s3.fetch, now: () => new Date(T2) });
-  await home.runtime.syncAllDataToS3();
-  await work.runtime.syncAllDataToS3();
-
-  home.state.data = sharedData([note('shared-note', 'home edit', T1)]);
-  work.state.data = sharedData([note('shared-note', 'work edit', T1)]);
-  s3.raceNextConditionalHeadWrites(2);
-  const [homeResult, workResult] = await Promise.all([
-    home.runtime.syncAllDataToS3(),
-    work.runtime.syncAllDataToS3(),
-  ]);
-
-  assert.deepEqual(
-    [homeResult.action, workResult.action].sort(),
-    ['conflict', 'pushed'],
-    'one CAS winner must become cloud and the loser must reconcile as a conflict',
-  );
-  const loser = homeResult.action === 'conflict' ? home : work;
-  const winner = homeResult.action === 'pushed' ? home : work;
-  const winnerContent = winner === home ? 'home edit' : 'work edit';
-  const loserContent = loser === home ? 'home edit' : 'work edit';
-  const canonical = loser.state.data.notes.notes.find((item) => item.id === 'shared-note');
-  const conflict = loser.state.data.notes.notes.find((item) => item.id !== 'shared-note');
-  assert.equal(canonical.content, winnerContent, 'the CAS winner remains canonical cloud data');
-  assert.equal(conflict.content, loserContent);
-  assert.match(conflict.name, / \(Conflict\)$/);
-  assert.ok(conflict.tags.includes('Conflict'));
-  assert.equal(loser.runtime.getSyncState().status, 'conflict');
-  assert.equal(loser.runtime.getSyncState().conflictCount, 1);
-
-  assert.equal((await winner.runtime.syncAllDataToS3()).action, 'pulled');
-  assert.deepEqual(winner.state.data.notes.notes, loser.state.data.notes.notes);
+  assert.equal(applyAttempts, 3);
+  assert.equal(work.state.data.hosts.items[0].name, 'Cloud Host');
+  assert.equal(work.state.data.proxy.settings.mode, 'global');
+  assert.equal(work.runtime.getSyncState().lastRevision, result.revision);
 });
 
 test('a true Hosts conflict keeps cloud canonical and saves an encrypted local recovery', async (t) => {
   const s3 = new MemoryS3();
-  const base = sharedData([], [host('shared-host', 'Base Host')]);
-  const home = await createRuntime(t, { clientId: 'home', data: base, fetchImpl: s3.fetch, now: () => new Date(T2) });
-  const work = await createRuntime(t, { clientId: 'work', data: sharedData(), fetchImpl: s3.fetch, now: () => new Date(T2) });
+  const base = sharedData([host('shared-host', 'Base Host')]);
+  const home = await createRuntime(t, { clientId: 'home', data: base, fetchImpl: s3.fetch });
+  const work = await createRuntime(t, { clientId: 'work', data: sharedData(), fetchImpl: s3.fetch });
   await home.runtime.syncAllDataToS3();
   await work.runtime.syncAllDataToS3();
 
-  home.state.data = sharedData([], [host('shared-host', 'Cloud Host')]);
+  home.state.data = sharedData([host('shared-host', 'Cloud Host')]);
   await home.runtime.syncAllDataToS3();
-  work.state.data = sharedData([], [host('shared-host', 'Local Host')]);
+  work.state.data = sharedData([host('shared-host', 'Local Host')]);
   const result = await work.runtime.syncAllDataToS3();
 
   assert.equal(result.action, 'conflict');
@@ -2213,14 +1255,13 @@ test('a true Hosts conflict keeps cloud canonical and saves an encrypted local r
   assert.doesNotMatch(JSON.stringify(envelope), /Local Host|host-password/);
 });
 
-test('encrypted local recovery serialization accepts large ciphertext', () => {
-  const largeContent = 'x'.repeat(950_000);
-  const largeNotes = Array.from({ length: 14 }, (_, index) => note(`large-note-${index}`, largeContent));
-  const recovery = createS3LocalRecoverySnapshot(sharedData(largeNotes), {
+test('encrypted local recovery serialization accepts large settings ciphertext', () => {
+  const largeSubscription = 'x'.repeat(13 * 1024 * 1024);
+  const recovery = createS3LocalRecoverySnapshot(sharedData([], { subscriptionYaml: largeSubscription }), {
     appVersion: '0.3.72',
     recoveryId: 'large-recovery',
     clientId: 'large-client',
-    createdAt: T2,
+    createdAt: T0,
   });
   const envelope = encryptS3LocalRecovery(recovery, SYNC_KEY, (size) => Buffer.alloc(size, size));
   assert.ok(envelope.ciphertext.length > 16 * 1024 * 1024, 'test must cover a multi-megabyte base64 ciphertext');
@@ -2228,8 +1269,7 @@ test('encrypted local recovery serialization accepts large ciphertext', () => {
   const serialized = serializeEncryptedS3LocalRecovery(envelope);
   const decrypted = decryptS3LocalRecovery(JSON.parse(serialized), SYNC_KEY);
   assert.equal(decrypted.recoveryId, 'large-recovery');
-  assert.equal(decrypted.data.notes.notes.length, largeNotes.length);
-  assert.equal(decrypted.data.notes.notes[13].content.length, largeContent.length);
+  assert.equal(decrypted.data.proxy.subscriptionYaml.length, largeSubscription.length);
 });
 
 test('S3SyncRuntime keeps one in-flight reconcile for concurrent manual requests', async (t) => {
@@ -2339,79 +1379,20 @@ test('S3SyncRuntime does not schedule its startup sync after shutdown starts', a
   assert.equal(runtime.debounceTimer, undefined);
 });
 
-test('background polling does not upload pending Notes or clear their pending status', async (t) => {
-  let pending = false;
-  let now = Date.parse(T0);
-  const modes = [];
-  const client = await createRuntime(t, {
-    clientId: 'adaptive-poll', data: sharedData(), fetchImpl: new MemoryS3().fetch,
-    now: () => new Date(now),
-    notesDatabase: {
-      hasPendingChanges: async () => pending,
-      sync: async (_connection, _legacy, mode, onUpload) => {
-        modes.push(mode);
-        if (mode === 'check' || !pending) return 'up-to-date';
-        onUpload?.(); pending = false; return 'pushed';
-      },
-    },
-  });
-  await client.runtime.syncAllDataToS3();
-  pending = true;
-  client.runtime.markLocalChange({ kind: 'notes', upsertIds: ['n'] });
-  await waitFor(() => client.runtime.getSyncState().pending, 'pending Notes');
-  assert.equal(client.runtime.notesUploadSchedule.delay(now), 30_000);
-  now += 10_000;
-  await client.runtime.performSync(true, false, true);
-  assert.equal(modes.at(-1), 'check');
-  assert.equal(pending, true);
-  assert.equal(client.runtime.getSyncState().pending, true);
-  assert.equal(client.runtime.notesUploadSchedule.delay(now), 20_000);
-  await client.runtime.uploadPendingNotes();
-  assert.equal(modes.at(-1), 'auto');
-  assert.equal(pending, false);
-  assert.ok(client.syncStates.some((state) => state.phase === 'uploading'));
-  const count = modes.length;
-  await client.runtime.uploadPendingNotes();
-  assert.equal(modes.length, count, 'leaving an unchanged page does not request a transfer');
-});
-
-test('page departure respects retry backoff while an explicit quit-sync can retry', async (t) => {
-  let offline = true;
-  let attempts = 0;
-  const client = await createRuntime(t, {
-    clientId: 'adaptive-retry', data: sharedData(), fetchImpl: new MemoryS3().fetch,
-    notesDatabase: {
-      hasPendingChanges: async () => true,
-      sync: async () => { attempts++; if (offline) throw new Error('offline'); return 'pushed'; },
-    },
-  });
-  await assert.rejects(client.runtime.uploadPendingNotes(), /offline/);
-  assert.equal(attempts, 1);
-  await client.runtime.uploadPendingNotes();
-  assert.equal(attempts, 1);
-  offline = false;
-  await client.runtime.uploadPendingNotes(true);
-  assert.equal(attempts, 2);
-});
-
-test('automatic settings polling is installed for the database-capable runtime, without focus or resume triggers', async () => {
-  const [runtimeSource, mainSource] = await Promise.all([
-    readFile(path.join(__dirname, '..', 'src', 'main', 's3', 's3Sync.ts'), 'utf8'),
-    readFile(path.join(__dirname, '..', 'src', 'main', 'core', 'main.ts'), 'utf8'),
-  ]);
-  assert.doesNotMatch(runtimeSource, /AUTO_SYNC_INTERVAL_MS|checkForRemoteChanges/);
+test('automatic settings polling uses one minute interval and the ordinary reconcile', async () => {
+  const runtimeSource = await readFile(path.join(__dirname, '..', 'src', 'main', 's3', 's3Sync.ts'), 'utf8');
   assert.equal((runtimeSource.match(/setInterval\(/g) ?? []).length, 1);
-  assert.match(runtimeSource, /if \(this\.options\.notesDatabase\) \{\s*this\.databasePollTimer = setInterval\([\s\S]*?60_000\)/);
-  assert.doesNotMatch(mainSource, /powerMonitor|s3SyncRuntime\?\.checkForRemoteChanges/);
-  assert.match(runtimeSource, /startAutoSync\(\)[\s\S]*?await this\.requestSync\(false, true\)/);
-  assert.match(runtimeSource, /finally \{\s*this\.updateStartupStatus\('ready'\);/);
+  assert.match(runtimeSource, /this\.pollTimer = setInterval\([\s\S]*?60_000\)/);
+  assert.match(runtimeSource, /startAutoSync\(\)[\s\S]*?await this\.requestSync\(false\)/);
+  assert.match(runtimeSource, /finally \{ this\.updateStartupStatus\('ready'\); \}/);
+  assert.doesNotMatch(runtimeSource, /NotesDatabaseSync|notesDatabaseS3|NotesUploadSchedule|quitConfirmation/);
 });
 
 test('S3SyncRuntime returns bounded safe errors without leaking endpoint, data, or credentials', async (t) => {
-  const secretContent = 'host-password-and-private-note';
+  const secretContent = 'host-password-and-private-settings';
   const runtime = await createRuntime(t, {
     clientId: 'safe-error',
-    data: sharedData([note('private-note', secretContent)]),
+    data: sharedData([host('private-host', secretContent)]),
     fetchImpl: async () => new Response(
       `<Error><Code>AccessDenied</Code><Message>${SECRET_KEY} ${secretContent} ${ENDPOINT}</Message></Error>`,
       { status: 403 },
@@ -2420,401 +1401,30 @@ test('S3SyncRuntime returns bounded safe errors without leaking endpoint, data, 
 
   await assert.rejects(runtime.runtime.syncAllDataToS3(), (error) => {
     assert.equal(error.message, 'S3 sync failed (403 AccessDenied).');
-    assert.doesNotMatch(error.message, /wJalr|host-password|private-note|s3\.example/);
+    assert.doesNotMatch(error.message, /wJalr|host-password|private-host|s3\.example/);
     return true;
   });
   const state = runtime.runtime.getSyncState();
   assert.equal(state.status, 'error');
   assert.equal(state.message, 'S3 sync failed (403 AccessDenied).');
-  assert.doesNotMatch(JSON.stringify(state), /wJalr|host-password|private-note|s3\.example/);
+  assert.doesNotMatch(JSON.stringify(state), /wJalr|host-password|private-host|s3\.example/);
 });
 
-test('sync runtime reports request failures and the failing phase through its local diagnostics callback', async t => {
+test('sync runtime reports request failures and the failing phase through its local diagnostics callback', async (t) => {
   const events = [];
   const client = await createRuntime(t, {
-    clientId: 'diagnostics', data: sharedData(), onDiagnostic: event => events.push(event),
+    clientId: 'diagnostics',
+    data: sharedData(),
+    onDiagnostic: (event) => events.push(event),
     fetchImpl: async () => new Response('<Error><Code>AccessDenied</Code><Message>private-body</Message></Error>', { status: 403 }),
   });
   await assert.rejects(client.runtime.syncAllDataToS3(), /403/);
-  assert.ok(events.some(event => event.kind === 'http-failure' && event.objectType === 'head' && event.code === 'AccessDenied'));
-  assert.ok(events.some(event => event.kind === 'sync-failure' && event.phase === 'checking'));
+  assert.ok(events.some((event) => event.kind === 'http-failure' && event.objectType === 'head' && event.code === 'AccessDenied'));
+  assert.ok(events.some((event) => event.kind === 'sync-failure' && event.phase === 'checking'));
   assert.doesNotMatch(JSON.stringify(events), /private-body/);
 });
 
-async function databaseModeManifest(s3, syncEncryptionKey = SYNC_KEY) {
-  const { S3V4ObjectStore } = require('../dist/main/s3/s3SyncV4');
-  const store = new S3V4ObjectStore({ ...settingsDraft(), syncEncryptionKey, fetchImpl: s3.fetch });
-  const head = await store.getHead();
-  assert.equal(head.status, 'found');
-  const remote = await store.getManifest(head.head.revision, head.head.manifestSha256);
-  assert.equal(remote.status, 'found');
-  return { store, manifest: remote.manifest };
-}
-
-test('database mode preserves legacy Notes and tombstones without transferring Note or tree objects', async (t) => {
-  const s3 = new MemoryS3();
-  const legacy = await createRuntime(t, {
-    clientId: 'legacy', fetchImpl: s3.fetch,
-    data: sharedData([note('kept', 'legacy content')], [], [{ id: 'deleted', deletedAt: T1 }]),
-  });
-  const initial = await legacy.runtime.syncAllDataToS3();
-  const before = await databaseModeManifest(s3);
-  const originalObjects = new Map(s3.objects);
-  const client = await createRuntime(t, {
-    clientId: 'database', data: sharedData([], [host('new-host', 'New Host')]), fetchImpl: s3.fetch,
-    persistedSettings: { lastRevision: initial.revision },
-    notesDatabase: { sync: async () => 'up-to-date' },
-    notesIncrementalProvider: () => assert.fail('SQLite mode must not publish incremental Notes'),
-  });
-  s3.calls.length = 0;
-  assert.equal((await client.runtime.syncAllDataToS3()).action, 'pushed');
-  assert.ok(s3.calls.every((call) => !/\/notes(?:-trees)?\//.test(call.url)));
-  const after = await databaseModeManifest(s3);
-  assert.deepEqual(after.manifest.data.notes, before.manifest.data.notes);
-  for (const [url, object] of originalObjects) {
-    if (url !== s3.headUrl) assert.deepEqual(s3.objects.get(url), object);
-  }
-  assert.equal((await legacy.runtime.syncAllDataToS3()).action, 'pulled');
-  assert.equal(legacy.state.data.notes.notes[0].content, 'legacy content');
-  assert.equal(legacy.state.data.hosts.items[0].name, 'New Host');
-});
-
-test('database mode retries CAS with the newest legacy references and bounds repeated conflicts', async (t) => {
-  const s3 = new MemoryS3();
-  const legacy = await createRuntime(t, {
-    clientId: 'legacy-cas', data: sharedData([note('kept', 'before')]), fetchImpl: s3.fetch,
-  });
-  const initial = await legacy.runtime.syncAllDataToS3();
-  let raced = false;
-  const client = await createRuntime(t, {
-    clientId: 'database-cas', data: sharedData([], [host('h', 'Host')]),
-    persistedSettings: { lastRevision: initial.revision },
-    notesDatabase: { sync: async () => 'up-to-date' },
-    fetchImpl: async (url, options) => {
-      if (!raced && String(url) === s3.headUrl && options.method === 'PUT') {
-        raced = true;
-        legacy.state.data = sharedData([note('kept', 'after', T1)]);
-        await legacy.runtime.syncAllDataToS3();
-      }
-      return s3.fetch(url, options);
-    },
-  });
-  assert.equal((await client.runtime.syncAllDataToS3()).action, 'pushed');
-  const { store, manifest } = await databaseModeManifest(s3);
-  assert.equal((await store.getNote(manifest.data.notes.items[0])).object.note.content, 'after');
-
-  let conditionalWrites = 0;
-  const blocked = await createRuntime(t, {
-    clientId: 'database-bounded', data: sharedData([], [host('h', 'Changed Host')]),
-    persistedSettings: { lastRevision: manifest.revision },
-    notesDatabase: { sync: async () => 'up-to-date' },
-    fetchImpl: async (url, options) => {
-      if (String(url) === s3.headUrl && options.method === 'PUT') {
-        conditionalWrites += 1;
-        return new Response('', { status: 412 });
-      }
-      return s3.fetch(url, options);
-    },
-  });
-  const originalHead = s3.head.body;
-  await assert.rejects(blocked.runtime.syncAllDataToS3(), /concurrently too many times/);
-  assert.equal(conditionalWrites, 4);
-  assert.equal(s3.head.body, originalHead);
-});
-
-test('database migration loads the committed legacy base before settings reconciliation advances it', async (t) => {
-  const s3 = new MemoryS3();
-  const legacy = await createRuntime(t, {
-    clientId: 'migration-source', data: sharedData([note('n', 'base')]), fetchImpl: s3.fetch,
-  });
-  const initial = await legacy.runtime.syncAllDataToS3();
-  legacy.state.data = sharedData([note('n', 'cloud', T1)], [host('h', 'Remote')]);
-  await legacy.runtime.syncAllDataToS3();
-  let loaded;
-  let client;
-  client = await createRuntime(t, {
-    clientId: 'migration-target', data: sharedData(), fetchImpl: s3.fetch,
-    persistedSettings: { lastRevision: initial.revision },
-    notesDatabase: { sync: async (connection, loadLegacy) => {
-      assert.equal(connection.syncEncryptionKey, SYNC_KEY);
-      assert.equal(connection.signal.aborted, false);
-      assert.equal((await client.runtime.getSettings()).lastRevision, initial.revision);
-      loaded = await loadLegacy();
-      return 'pushed';
-    } },
-  });
-  const result = await client.runtime.syncAllDataToS3();
-  assert.equal(result.action, 'pushed');
-  assert.equal(loaded.base.notes[0].content, 'base');
-  assert.equal(loaded.cloud.notes[0].content, 'cloud');
-  assert.deepEqual(client.state.data.notes, sharedData().notes);
-  assert.equal(client.state.data.hosts.items[0].name, 'Remote');
-});
-
-test('database migration uses the current legacy base for same or uncommitted self revisions', async (t) => {
-  for (const sameClient of [false, true]) {
-    const s3 = new MemoryS3();
-    const legacy = await createRuntime(t, {
-      clientId: `self-source-${sameClient}`, data: sharedData([note('n', 'current')]), fetchImpl: s3.fetch,
-    });
-    const initial = await legacy.runtime.syncAllDataToS3();
-    let loaded;
-    const client = await createRuntime(t, {
-      clientId: sameClient ? `self-source-${sameClient}` : 'other-client',
-      data: sharedData(), fetchImpl: s3.fetch,
-      persistedSettings: { lastRevision: sameClient ? 'missing-old-base' : initial.revision },
-      notesDatabase: { sync: async (_connection, loadLegacy) => {
-        loaded = await loadLegacy();
-        return 'up-to-date';
-      } },
-    });
-    await client.runtime.syncAllDataToS3();
-    assert.deepEqual(loaded.base, loaded.cloud);
-  }
-});
-
-test('database migration fails closed on a missing base or offline legacy head', async (t) => {
-  for (const offline of [false, true]) {
-    const s3 = new MemoryS3();
-    const legacy = await createRuntime(t, {
-      clientId: 'fail-source', data: sharedData([note('n', 'preserved')]), fetchImpl: s3.fetch,
-    });
-    await legacy.runtime.syncAllDataToS3();
-    const originalHead = s3.head.body;
-    let databasePublished = false;
-    const client = await createRuntime(t, {
-      clientId: 'fail-migration', data: sharedData(),
-      persistedSettings: { lastRevision: 'missing-base' },
-      fetchImpl: offline ? async () => new Response('', { status: 503 }) : s3.fetch,
-      notesDatabase: { sync: async (_connection, loadLegacy) => {
-        await loadLegacy();
-        databasePublished = true;
-        return 'pushed';
-      } },
-    });
-    await assert.rejects(client.runtime.startAutoSync(), offline ? /S3 sync failed/ : /previous S3 sync manifest is missing/);
-    assert.equal(client.runtime.getStartupSyncState().status, 'ready');
-    assert.equal(databasePublished, false);
-    assert.equal(s3.head.body, originalHead);
-    assert.deepEqual(client.state.data, sharedData());
-  }
-});
-
-test('Notes guard requires offline consent, resets consent on recovery, and locks divergence', async (t) => {
-  let outcome = 'up-to-date';
-  let frozen = 0;
-  let released = 0;
-  const modes = [];
-  const client = await createRuntime(t, {
-    clientId: 'guard', data: sharedData(), fetchImpl: new MemoryS3().fetch,
-    freezeNotesForGuard: async () => { frozen += 1; return () => { released += 1; }; },
-    notesDatabase: {
-      sync: async (_connection, _legacy, mode) => {
-        modes.push(mode);
-        if (outcome === 'offline') throw new Error('unreachable');
-        return outcome;
-      },
-      classifyObserved: async () => outcome,
-    },
-  });
-  assert.deepEqual(await client.runtime.checkNotesSync(), { status: 'ready', editable: true });
-  assert.doesNotThrow(() => client.runtime.assertNotesEditable());
-  outcome = 'offline';
-  assert.deepEqual(await client.runtime.checkNotesSync(), { status: 'offline', editable: false });
-  assert.throws(() => client.runtime.assertNotesEditable(), /read-only/);
-  assert.deepEqual(client.runtime.allowOfflineNotesEditing(), { status: 'offline', editable: true });
-  assert.deepEqual(await client.runtime.checkNotesSync(), { status: 'offline', editable: true });
-  outcome = 'up-to-date';
-  await client.runtime.checkNotesSync();
-  outcome = 'offline';
-  assert.equal((await client.runtime.checkNotesSync()).editable, false);
-  client.runtime.allowOfflineNotesEditing();
-  outcome = 'diverged';
-  assert.deepEqual(await client.runtime.checkNotesSync(), { status: 'diverged', editable: false });
-  assert.throws(() => client.runtime.allowOfflineNotesEditing(), /not available/);
-  await assert.rejects(client.runtime.syncAllDataToS3(), /cannot sync/);
-  assert.equal(modes.at(-1), 'manual');
-  assert.equal(frozen, released);
-  assert.equal(frozen, 3);
-});
-
-test('Notes guard bypasses unconfigured S3 without a remote request or editing restriction', async (t) => {
-  const client = await createRuntime(t, {
-    clientId: 'guard-disabled', data: sharedData(), fetchImpl: async () => { throw new Error('unexpected request'); },
-    notesDatabase: { sync: async () => { throw new Error('unexpected database check'); } },
-    persistedSettings: { encryptedAccessKeyId: undefined, encryptedSecretAccessKey: undefined },
-  });
-  assert.deepEqual(await client.runtime.checkNotesSync(), { status: 'not-configured', editable: true });
-  assert.doesNotThrow(() => client.runtime.assertNotesEditable());
-});
-
-test('Notes guard flushes late drafts before publishing a remote-update lock', async (t) => {
-  let outcome = 'up-to-date';
-  const client = await createRuntime(t, {
-    clientId: 'guard-fence', data: sharedData(), fetchImpl: new MemoryS3().fetch,
-    freezeNotesForGuard: async () => { outcome = 'diverged'; return () => {}; },
-    notesDatabase: { sync: async () => outcome, classifyObserved: async () => outcome },
-  });
-  await client.runtime.checkNotesSync();
-  outcome = 'remote-updated';
-  assert.deepEqual(await client.runtime.checkNotesSync(), { status: 'diverged', editable: false });
-});
-
-test('database mode applies settings during Notes typing and fences actual settings edits', async (t) => {
-  const s3 = new MemoryS3();
-  const legacy = await createRuntime(t, {
-    clientId: 'apply-source', data: sharedData([note('n', 'legacy')], [host('h', 'Cloud')]), fetchImpl: s3.fetch,
-  });
-  await legacy.runtime.syncAllDataToS3();
-  let client;
-  let applies = 0;
-  client = await createRuntime(t, {
-    clientId: 'settings-apply', data: sharedData(), fetchImpl: s3.fetch,
-    notesDatabase: { sync: async () => 'up-to-date' },
-    onSnapshotProvider: () => client.runtime.markLocalChange({ kind: 'notes', upsertIds: ['typing'] }),
-    snapshotApplier: ({ data, expectedLocal, state }) => {
-      applies += 1;
-      assert.deepEqual(data.notes, sharedData().notes);
-      assert.deepEqual(expectedLocal.notes, sharedData().notes);
-      if (applies === 1) {
-        state.data = sharedData([], [host('h', 'Late local edit')]);
-        return false;
-      }
-      assert.deepEqual(state.data, expectedLocal);
-      state.data = clone(data);
-      return true;
-    },
-  });
-  assert.equal((await client.runtime.syncAllDataToS3()).action, 'conflict');
-  assert.equal(applies, 2);
-  assert.equal(client.state.data.hosts.items[0].name, 'Cloud');
-  assert.equal(client.runtime.getSyncState().pending, true);
-  const directory = path.join(client.userDataPath, 's3-sync-recovery');
-  const files = await readdir(directory);
-  const recovery = decryptS3LocalRecovery(JSON.parse(await readFile(path.join(directory, files[0]), 'utf8')), SYNC_KEY);
-  assert.equal(recovery.data.hosts.items[0].name, 'Late local edit');
-});
-
-test('database rotation preserves legacy objects and retires the previous key only after both syncs succeed', async (t) => {
-  const s3 = new MemoryS3();
-  const legacy = await createRuntime(t, {
-    clientId: 'rotation-source', data: sharedData([note('n', 'legacy rotation')]), fetchImpl: s3.fetch,
-  });
-  const initial = await legacy.runtime.syncAllDataToS3();
-  const originals = new Map(s3.objects);
-  const rotated = Buffer.alloc(32, 0x62).toString('base64url');
-  let databaseFails = true;
-  let settingsFail = true;
-  let calls = 0;
-  const client = await createRuntime(t, {
-    clientId: 'database-rotation', data: sharedData(),
-    persistedSettings: {
-      lastRevision: initial.revision,
-      encryptedSyncEncryptionKey: fakeProtector().encryptString(rotated).toString('base64'),
-      encryptedPreviousSyncEncryptionKey: fakeProtector().encryptString(SYNC_KEY).toString('base64'),
-    },
-    notesDatabase: { sync: async (connection) => {
-      calls += 1;
-      assert.equal(connection.previousSyncEncryptionKey, SYNC_KEY);
-      assert.equal(connection.syncEncryptionKey, rotated);
-      if (databaseFails) throw new Error('Database rotation failed.');
-      return 'pushed';
-    } },
-    fetchImpl: (url, options) => settingsFail
-      ? Promise.resolve(new Response('', { status: 503 })) : s3.fetch(url, options),
-  });
-  const saved = async () => JSON.parse(await readFile(path.join(client.userDataPath, 's3-sync.json'), 'utf8'));
-  await assert.rejects(client.runtime.syncAllDataToS3(), /Database rotation failed/);
-  assert.ok((await saved()).encryptedPreviousSyncEncryptionKey);
-  databaseFails = false;
-  await assert.rejects(client.runtime.syncAllDataToS3(), /S3 sync failed/);
-  assert.ok((await saved()).encryptedPreviousSyncEncryptionKey);
-  assert.equal(s3.head.body, originals.get(s3.headUrl).body);
-  settingsFail = false;
-  assert.equal((await client.runtime.syncAllDataToS3()).action, 'pushed');
-  assert.equal(calls, 3);
-  assert.equal((await saved()).encryptedPreviousSyncEncryptionKey, undefined);
-  const { store, manifest } = await databaseModeManifest(s3, rotated);
-  assert.equal(manifest.data.notes.items[0].encryptionKeyId, getS3SyncEncryptionKeyId(rotated));
-  assert.equal(manifest.data.notes.tree.encryptionKeyId, getS3SyncEncryptionKeyId(rotated));
-  assert.equal((await store.getNote(manifest.data.notes.items[0])).object.note.content, 'legacy rotation');
-  assert.equal((await store.getNotesTree(manifest.data.notes.tree)).status, 'found');
-  for (const [url, object] of originals) {
-    if (url !== s3.headUrl) assert.deepEqual(s3.objects.get(url), object);
-  }
-});
-
-test('database mode initializes a missing v4 head and combines Notes-only sync actions', async (t) => {
-  const s3 = new MemoryS3();
-  let notesAction = 'up-to-date';
-  const client = await createRuntime(t, {
-    clientId: 'database-empty', data: sharedData(), fetchImpl: s3.fetch,
-    notesDatabase: { sync: async (_connection, loadLegacy) => {
-      if (!s3.head) assert.equal(await loadLegacy(), undefined);
-      return notesAction;
-    } },
-  });
-  assert.equal((await client.runtime.syncAllDataToS3()).action, 'pushed');
-  assert.deepEqual((await databaseModeManifest(s3)).manifest.data.notes.items, []);
-  for (const action of ['up-to-date', 'pulled', 'pushed']) {
-    notesAction = action;
-    assert.equal((await client.runtime.syncAllDataToS3()).action, action);
-  }
-});
-
-test('database settings fail closed on a wrong key, missing base, or missing legacy object during rotation', async (t) => {
-  for (const failure of ['wrong-key', 'missing-base', 'missing-note']) {
-    const s3 = new MemoryS3();
-    const legacy = await createRuntime(t, {
-      clientId: `safe-source-${failure}`, data: sharedData([note('n', 'keep me')]), fetchImpl: s3.fetch,
-    });
-    const initial = await legacy.runtime.syncAllDataToS3();
-    const { manifest } = await databaseModeManifest(s3);
-    if (failure === 'missing-note') {
-      s3.objects.delete(buildS3V4NoteObjectUrl(ENDPOINT, BUCKET, manifest.data.notes.items[0].objectId));
-    }
-    const newKey = Buffer.alloc(32, 0x63).toString('base64url');
-    const client = await createRuntime(t, {
-      clientId: `safe-database-${failure}`, data: sharedData(), fetchImpl: s3.fetch,
-      persistedSettings: {
-        lastRevision: failure === 'missing-base' ? 'missing-revision' : initial.revision,
-        ...(failure !== 'missing-base' ? {
-          encryptedSyncEncryptionKey: fakeProtector().encryptString(newKey).toString('base64'),
-        } : {}),
-        ...(failure === 'missing-note' ? {
-          encryptedPreviousSyncEncryptionKey: fakeProtector().encryptString(SYNC_KEY).toString('base64'),
-        } : {}),
-      },
-      notesDatabase: { sync: async () => 'up-to-date' },
-    });
-    const originalHead = s3.head.body;
-    s3.calls.length = 0;
-    const expected = failure === 'wrong-key' ? /Sync Encryption Key does not match/
-      : failure === 'missing-base' ? /previous S3 sync manifest is missing/ : /missing Note object/;
-    await assert.rejects(client.runtime.syncAllDataToS3(), expected);
-    assert.equal(s3.head.body, originalHead);
-    assert.ok(s3.calls.every((call) => call.method === 'GET'));
-    assert.deepEqual(client.state.data, sharedData());
-    if (failure === 'missing-note') {
-      const settings = JSON.parse(await readFile(path.join(client.userDataPath, 's3-sync.json'), 'utf8'));
-      assert.ok(settings.encryptedPreviousSyncEncryptionKey);
-    }
-  }
-});
-
- test('server Notes mode disables database sync while preserving the settings-only protocol', async t => {
-  const s3 = new MemoryS3();
-  const remote = await createRuntime(t, { clientId: 'server-notes-mode', data: sharedData([]), fetchImpl: s3.fetch,
-    notesDatabase: { sync: async () => { throw new Error('Database sync must not run'); }, hasPendingChanges: async () => { throw new Error('Database must not be inspected'); } },
-    notesDatabaseEnabled: () => false,
-  });
-  assert.equal(await remote.runtime.hasPendingNotesUpload(), false);
-  await remote.runtime.syncAllDataToS3();
-  assert.ok(s3.calls.length > 0);
-  assert.equal(remote.runtime.getSyncState().status, 'synced');
-});
-
-test('settings polling pulls new services with server Notes enabled and after a Notes mode change', async t => {
+test('settings polling pulls new services without any Notes database channel', async (t) => {
   let poll;
   t.mock.method(global, 'setInterval', (callback, delay) => {
     assert.equal(delay, 60_000);
@@ -2822,53 +1432,65 @@ test('settings polling pulls new services with server Notes enabled and after a 
     return { unref() {} };
   });
   const s3 = new MemoryS3();
-  const source = await createRuntime(t, { clientId: 'host-source', data: sharedData([], [host('h', 'Host')]), fetchImpl: s3.fetch,
-    notesDatabase: { sync: async () => 'up-to-date' }, notesDatabaseEnabled: () => false });
+  const source = await createRuntime(t, {
+    clientId: 'host-source',
+    data: sharedData([host('host-1', 'Host')]),
+    fetchImpl: s3.fetch,
+  });
   await source.runtime.syncAllDataToS3();
-  let databaseEnabled = false;
-  let notesChecks = 0;
-  const receiver = await createRuntime(t, { clientId: 'host-receiver', data: sharedData(), fetchImpl: s3.fetch,
-    notesDatabase: { sync: async () => { notesChecks++; throw new Error('Notes unavailable'); } },
-    notesDatabaseEnabled: () => databaseEnabled });
+  const receiver = await createRuntime(t, {
+    clientId: 'host-receiver',
+    data: sharedData(),
+    fetchImpl: s3.fetch,
+  });
   await receiver.runtime.startAutoSync();
   for (const name of ['people-management', 'another-service']) {
     source.state.data.hosts.items[0].services.push({ id: name, name, startCommand: 'sleep 60', port: 8081 });
     await source.runtime.syncAllDataToS3();
     poll();
-    await waitFor(() => receiver.state.data.hosts.items[0].services.some(service => service.name === name), 'service pulled');
+    await waitFor(
+      () => receiver.state.data.hosts.items[0].services.some((service) => service.name === name),
+      'service was not pulled by settings polling',
+    );
     await receiver.runtime.operationQueue;
-    if (!databaseEnabled) {
-      assert.equal(notesChecks, 0);
-      assert.equal(receiver.runtime.getSyncState().status, 'synced');
-    } else {
-      assert.equal(notesChecks, 1, 'the separate Notes check can fail without failing settings sync');
-      assert.equal(receiver.runtime.getSyncState().status, 'synced');
-    }
-    databaseEnabled = true;
+    assert.equal(receiver.runtime.getSyncState().status, 'synced');
   }
 });
 
-test('host edit debounce synchronizes settings without invoking the Notes database', async t => {
+test('host edit debounce synchronizes settings and clears pending state', async (t) => {
   const s3 = new MemoryS3();
-  let notesChecks = 0;
-  const client = await createRuntime(t, { clientId: 'host-debounce', data: sharedData([], [host('h', 'Host')]), fetchImpl: s3.fetch,
-    notesDatabase: { sync: async () => { notesChecks++; throw new Error('Notes unavailable'); } } });
-  await client.runtime.performSync(true, false, true, true);
-  client.state.data.hosts.items[0].services.push({ id: 'new-service', name: 'New service', startCommand: 'sleep 60', port: 8081 });
+  const client = await createRuntime(t, {
+    clientId: 'host-debounce',
+    data: sharedData([host('host-1', 'Host')]),
+    fetchImpl: s3.fetch,
+  });
+  await client.runtime.syncAllDataToS3();
+  client.state.data.hosts.items[0].services.push({
+    id: 'new-service',
+    name: 'New service',
+    startCommand: 'sleep 60',
+    port: 8081,
+  });
   let settingsTimer;
   const nativeTimeout = global.setTimeout;
   t.mock.method(global, 'setTimeout', (callback, delay, ...args) => {
-    if (delay === 5_000) { settingsTimer = callback; return { unref() {} }; }
+    if (delay === 2_000) {
+      settingsTimer = callback;
+      return { unref() {} };
+    }
     return nativeTimeout(callback, delay, ...args);
   });
   client.runtime.markLocalChange();
-  await waitFor(() => settingsTimer, 'settings debounce');
+  await waitFor(() => settingsTimer, 'settings debounce was not scheduled');
   settingsTimer();
-  await client.runtime.operationQueue;
-  assert.equal(notesChecks, 0);
-  const receiver = await createRuntime(t, { clientId: 'host-debounce-reader', data: sharedData(), fetchImpl: s3.fetch,
-    notesDatabase: {}, notesDatabaseEnabled: () => false });
+  await waitFor(() => client.runtime.getSyncState().status === 'synced', 'settings did not synchronize');
+
+  const receiver = await createRuntime(t, {
+    clientId: 'host-debounce-reader',
+    data: sharedData(),
+    fetchImpl: s3.fetch,
+  });
   await receiver.runtime.syncAllDataToS3();
-  assert.ok(receiver.state.data.hosts.items[0].services.some(service => service.id === 'new-service'));
-  assert.equal(client.runtime.getSyncState().pending, true, 'settings sync must not clear pending Notes');
+  assert.ok(receiver.state.data.hosts.items[0].services.some((service) => service.id === 'new-service'));
+  assert.equal(client.runtime.getSyncState().pending, false);
 });

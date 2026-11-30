@@ -1,23 +1,18 @@
 const assert = require('node:assert/strict');
-const { createHash } = require('node:crypto');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const test = require('node:test');
 const Database = require('better-sqlite3');
-const { SqliteNotesStore, NOTES_DATABASE_MAX_BYTES } = require('../dist/main/notes/sqliteNotesStore');
-const { NotesStore, NOTE_LIMITS } = require('../dist/main/notes/notesStore');
-const { NotesTreeStore } = require('../dist/main/notes/notesTreeStore');
-const { NotesTreeViewStore } = require('../dist/main/notes/notesTreeViewStore');
-const { NotesWorkspaceApplyCoordinator } = require('../dist/main/notes/notesWorkspaceApply');
+const { SqliteNotesStore } = require('../dist/main/notes/sqliteNotesStore');
+const { NOTE_LIMITS, NOTES_SCHEMA_VERSION, rankNoteIdsForSearch } = require('../dist/main/notes/notesStore');
 const { EMPTY_RICH_TEXT_CONTENT } = require('../dist/shared/noteRichText');
 
 const timestamp = '2026-09-12T00:00:00.000Z';
 const draft = (overrides = {}) => ({ name: 'Example', content: 'body', language: 'text', tags: ['work'], ...overrides });
 const note = (id, overrides = {}) => ({ id, ...draft(), createdAt: timestamp, updatedAt: timestamp, ...overrides });
-const snapshot = (notes) => ({ schemaVersion: 1, notes });
-const emptyTree = () => ({ schemaVersion: 1, nodes: [] });
+const snapshot = (notes) => ({ schemaVersion: NOTES_SCHEMA_VERSION, notes });
 
 async function workspace(t, load = true) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'service-manager-sqlite-notes-'));
@@ -30,27 +25,23 @@ async function workspace(t, load = true) {
   return { directory, store };
 }
 
-async function legacyWorkspace(directory) {
-  const notes = new NotesStore(path.join(directory, 'notes-v4'));
-  await notes.load();
-  const tree = new NotesTreeStore(path.join(directory, 'notes-tree.json'));
-  const view = new NotesTreeViewStore(path.join(directory, 'notes-tree-view.json'));
-  const ids = notes.list().map((item) => item.id);
-  await tree.load(ids);
-  await view.load(ids);
-  return { notes, tree, view, coordinator: new NotesWorkspaceApplyCoordinator(directory, notes, tree, view) };
+function mutateDatabase(filePath, mutation) {
+  const db = new Database(filePath);
+  try { mutation(db); } finally { db.close(); }
 }
 
-test('cached lists and search remain correct across edits, deletion, replacement and external commits', async t => {
+test('cached lists and search remain correct across edits, deletion, replacement and external commits', async (t) => {
   const { store } = await workspace(t);
-  const { rankNoteIdsForSearch } = require('../dist/main/notes/notesStore');
   const rich = JSON.stringify({ type: 'doc', content: [{ type: 'paragraph', content: [{ type: 'text', text: '中文 needle body' }] }] });
   await store.replaceSnapshot(snapshot([note('a', { content: rich, language: 'richtext' }), note('b', { name: 'needle', tags: ['tag'] })]));
   for (const query of ['needle', '中文', 'tag', 'richtext', 'missing', '']) {
     assert.deepEqual(store.search(query), rankNoteIdsForSearch(store.list(), query));
     assert.deepEqual(store.search(query), rankNoteIdsForSearch(store.list(), query));
   }
-  const exposed = store.list(); exposed[0].content = 'mutated'; exposed[0].tags.push('mutated'); exposed.pop();
+  const exposed = store.list();
+  exposed[0].content = 'mutated';
+  exposed[0].tags.push('mutated');
+  exposed.pop();
   assert.equal(store.list().length, 2);
   assert.ok(!store.list()[0].tags.includes('mutated'));
   assert.notEqual(store.list()[0].content, 'mutated');
@@ -71,176 +62,20 @@ test('cached lists and search remain correct across edits, deletion, replacement
   assert.deepEqual(store.search('external'), ['c']);
   const created = await store.create();
   assert.ok(store.listIds().includes(created.id));
-  assert.ok(store.list().some(item => item.id === created.id));
+  assert.ok(store.list().some((item) => item.id === created.id));
 });
 
-async function mutatedSnapshot(directory, bytes, mutation) {
-  const temporaryDirectory = await fs.mkdtemp(path.join(directory, 'test-database-'));
-  const file = path.join(temporaryDirectory, 'notes.sqlite3');
-  let db;
-  try {
-    await fs.writeFile(file, bytes);
-    db = new Database(file);
-    mutation(db);
-    db.close();
-    db = undefined;
-    return await fs.readFile(file);
-  } finally {
-    db?.close();
-    await fs.rm(temporaryDirectory, { recursive: true, force: true });
-  }
-}
-
-test('SQLite Notes migrate notes, tombstones and hierarchy, retaining legacy files and local preferences', async (t) => {
-  const { directory, store } = await workspace(t, false);
-  const legacy = await legacyWorkspace(directory);
-  const state = {
-    notes: snapshot([note('child'), note('parent')]),
-    tombstones: [{ id: 'deleted', deletedAt: timestamp }],
-    tree: { schemaVersion: 1, nodes: [
-      { noteId: 'parent', parentId: null, order: 1024 },
-      { noteId: 'child', parentId: 'parent', order: 1024 },
-    ] },
-  };
-  await legacy.coordinator.replace(state);
-  const preferences = { schemaVersion: 1, expandedNoteIds: ['parent'] };
-  await fs.writeFile(path.join(directory, 'notes-tree-view.json'), JSON.stringify(preferences));
-  await fs.writeFile(path.join(directory, 'notes-share-settings.json'), 'local-share-secret-marker');
-  const legacyNames = await fs.readdir(path.join(directory, 'notes-v4'));
-  const before = await Promise.all(legacyNames.map((name) => fs.readFile(path.join(directory, 'notes-v4', name))));
-
-  await store.load();
-  assert.ok(store instanceof NotesStore);
+test('CRUD preserves defaults, normalization, isolated return values and durable row writes', async (t) => {
+  const { directory, store } = await workspace(t);
   assert.equal(store.databasePath, path.join(directory, 'notes.sqlite3'));
-  assert.deepEqual(store.exportSnapshot(), state.notes);
-  assert.deepEqual(store.exportTombstones(), state.tombstones);
-  const tree = store.createTreeStore();
-  assert.equal(tree, store.createTreeStore());
-  await tree.load(['child', 'parent']);
-  assert.deepEqual(tree.exportSnapshot(), state.tree);
-  assert.deepEqual(await fs.readdir(path.join(directory, 'notes-v4')), legacyNames);
-  assert.deepEqual(await Promise.all(legacyNames.map((name) => fs.readFile(path.join(directory, 'notes-v4', name)))), before);
-  assert.deepEqual(JSON.parse(await fs.readFile(path.join(directory, 'notes-tree-view.json'), 'utf8')), preferences);
-
-  const bytes = await store.snapshotBytes();
-  assert.deepEqual(await SqliteNotesStore.decodeSnapshot(bytes, directory), state);
-  assert.equal(bytes.includes(Buffer.from('expandedNoteIds')), false);
-  assert.equal(bytes.includes(Buffer.from('local-share-secret-marker')), false);
-  assert.equal(bytes.includes(Buffer.from('notes-share-settings')), false);
-  const schema = store.database.prepare('SELECT name FROM sqlite_schema ORDER BY name').all();
-  assert.deepEqual(schema.map((row) => row.name), ['meta', 'notes', 'tombstones', 'tree']);
+  assert.equal(store.database.pragma('journal_mode', { simple: true }), 'wal');
+  assert.equal(store.database.pragma('synchronous', { simple: true }), 2);
   if (process.platform !== 'win32') {
     assert.equal((await fs.stat(directory)).mode & 0o777, 0o700);
     for (const suffix of ['', '-wal', '-shm']) {
       assert.equal((await fs.stat(`${store.databasePath}${suffix}`)).mode & 0o777, 0o600);
     }
   }
-});
-
-test('migration replays a committed legacy apply and workspace journal before publishing SQLite', async (t) => {
-  const { directory, store } = await workspace(t, false);
-  const legacy = await legacyWorkspace(directory);
-  const target = {
-    notes: snapshot([note('child'), note('parent')]), tombstones: [],
-    tree: { schemaVersion: 1, nodes: [
-      { noteId: 'parent', parentId: null, order: 1024 },
-      { noteId: 'child', parentId: 'parent', order: 1024 },
-    ] },
-  };
-  // Leave the durable manifest and workspace marker while memory is stale.
-  const original = legacy.notes.applyIncrementalManifest;
-  legacy.notes.applyIncrementalManifest = async () => { throw new Error('interrupted legacy install'); };
-  await assert.rejects(legacy.coordinator.replace(target), /interrupted legacy install/);
-  legacy.notes.applyIncrementalManifest = original;
-  await fs.stat(path.join(directory, '.notes-v4.apply', 'manifest.json'));
-  await store.load();
-  assert.deepEqual(store.exportSnapshot(), target.notes);
-  const tree = store.createTreeStore();
-  await tree.load(['child', 'parent']);
-  assert.deepEqual(tree.snapshot(), target.tree);
-  await assert.rejects(fs.stat(path.join(directory, '.notes-workspace-apply.json')), { code: 'ENOENT' });
-  await assert.rejects(fs.stat(path.join(directory, '.notes-v4.apply')), { code: 'ENOENT' });
-});
-
-test('migration recovers a legacy directory swap and ignores abandoned SQLite staging', async (t) => {
-  const { directory, store } = await workspace(t, false);
-  const legacy = await legacyWorkspace(directory);
-  await legacy.notes.replaceSnapshot(snapshot([note('kept')]));
-  await fs.rename(path.join(directory, 'notes-v4'), path.join(directory, '.notes-v4.previous'));
-  const abandoned = await fs.mkdtemp(path.join(directory, '.notes-migrate-'));
-  await fs.writeFile(path.join(abandoned, 'notes.sqlite3'), 'incomplete');
-  await store.load();
-  assert.deepEqual(store.exportSnapshot(), snapshot([note('kept')]));
-  assert.equal(await fs.readFile(path.join(abandoned, 'notes.sqlite3'), 'utf8'), 'incomplete');
-  await fs.stat(path.join(directory, 'notes-v4'));
-});
-
-test('migration flushes a writable database before publication and preserves legacy data on flush failure', async (t) => {
-  const { directory, store } = await workspace(t, false);
-  const legacy = await legacyWorkspace(directory);
-  const expected = snapshot([note('legacy')]);
-  await legacy.notes.replaceSnapshot(expected);
-  const open = fs.open;
-  let failFlush = true;
-  let flushes = 0;
-  fs.open = async (file, flags, ...args) => {
-    const handle = await open(file, flags, ...args);
-    if (path.basename(file) === 'notes.sqlite3' && path.basename(path.dirname(file)).startsWith('.notes-migrate-')) {
-      const sync = handle.sync.bind(handle);
-      handle.sync = async () => {
-        // Match Windows FlushFileBuffers: read-only descriptors cannot sync.
-        if (flags === 'r') throw Object.assign(new Error('read-only fsync'), { code: 'EPERM' });
-        flushes++;
-        if (failFlush) throw Object.assign(new Error('simulated disk flush failure'), { code: 'EIO' });
-        return sync();
-      };
-    }
-    return handle;
-  };
-  try {
-    await assert.rejects(store.load(), { code: 'EIO' });
-    await assert.rejects(fs.stat(store.databasePath), { code: 'ENOENT' });
-    assert.equal((await fs.readdir(directory)).some((entry) => entry.startsWith('.notes-migrate-')), false);
-    await legacy.notes.load();
-    assert.deepEqual(legacy.notes.exportSnapshot(), expected);
-    failFlush = false;
-    await store.load();
-    assert.equal(flushes, 2);
-    assert.deepEqual(store.exportSnapshot(), expected);
-    await store.close();
-    await store.load();
-    assert.deepEqual(store.exportSnapshot(), expected);
-  } finally {
-    fs.open = open;
-  }
-});
-
-test('failed migration publication is retryable and an existing database is authoritative', async (t) => {
-  const { directory, store } = await workspace(t, false);
-  const legacy = await legacyWorkspace(directory);
-  await legacy.notes.replaceSnapshot(snapshot([note('legacy')]));
-  const rename = fs.rename;
-  fs.rename = async (source, target) => {
-    if (target === store.databasePath) throw new Error('simulated publication interruption');
-    return rename(source, target);
-  };
-  try { await assert.rejects(store.load(), /publication interruption/); } finally { fs.rename = rename; }
-  await assert.rejects(fs.stat(store.databasePath), { code: 'ENOENT' });
-  assert.equal((await fs.readdir(directory)).some((entry) => entry.startsWith('.notes-migrate-')), false);
-  await store.load();
-  await store.update('legacy', draft({ content: 'SQLite is authoritative' }));
-  await store.close();
-  await legacy.notes.update('legacy', draft({ content: 'old JSON' }));
-  await store.load();
-  assert.equal(store.get('legacy').content, 'SQLite is authoritative');
-  await store.load();
-  assert.equal(store.list().length, 1);
-});
-
-test('CRUD preserves defaults, normalization, isolated return values and durable row writes', async (t) => {
-  const { store } = await workspace(t);
-  assert.equal(store.database.pragma('journal_mode', { simple: true }), 'wal');
-  assert.equal(store.database.pragma('synchronous', { simple: true }), 2);
   const created = await store.create();
   assert.equal(created.name, 'Untitled note');
   assert.equal(created.language, 'richtext');
@@ -286,39 +121,33 @@ test('compareAndUpdate rejects stale and deleted bases, including an already mat
   await assert.rejects(store.update(base.id, draft()), /Note not found/);
 });
 
-test('SQLite and legacy stores reject the same invalid drafts and replacements', async (t) => {
-  const { directory, store } = await workspace(t);
-  const legacy = new NotesStore(path.join(directory, 'parity-legacy'));
-  await legacy.load();
-  for (const target of [legacy, store]) await target.replaceSnapshot(snapshot([note('base')]));
+test('invalid drafts, IDs, replacements and tombstones are rejected without partial mutation', async (t) => {
+  const { store } = await workspace(t);
+  await store.replaceSnapshot(snapshot([note('base')]));
   const cases = [
-    (target) => target.get(' '),
-    (target) => target.get(null),
-    (target) => target.update('base', draft({ language: 'unsupported' })),
-    (target) => target.update('base', draft({ name: 'n'.repeat(NOTE_LIMITS.nameCharacters + 1) })),
-    (target) => target.update('base', draft({ content: 'x'.repeat(NOTE_LIMITS.contentCharacters + 1) })),
-    (target) => target.update('base', draft({ tags: Array.from({ length: 33 }, (_, index) => String(index)) })),
-    (target) => target.update('base', draft({ tags: [false] })),
-    (target) => target.update('base', draft({ language: 'richtext', content: 'not JSON' })),
-    (target) => target.deleteMany('base'),
-    (target) => target.deleteMany([' ']),
-    (target) => target.deleteMany(Array(NOTE_LIMITS.notes + 1).fill('base')),
-    (target) => target.replaceSnapshot({ schemaVersion: 2, notes: [] }),
-    (target) => target.replaceSnapshot(snapshot([note('same'), note(' same ')])),
-    (target) => target.replaceSnapshot(snapshot([note('bad', { updatedAt: 'invalid' })])),
-    (target) => target.replaceSnapshot(snapshot([note('base')]), [{ id: 'base', deletedAt: timestamp }]),
-    (target) => target.replaceSnapshot(snapshot([]), [{ id: 'x', deletedAt: 'bad' }]),
-    (target) => target.replaceSnapshot(snapshot([]), [{ id: 'x', deletedAt: timestamp }, { id: ' x ', deletedAt: timestamp }]),
+    [(target) => target.get(' '), /Note ID is invalid/],
+    [(target) => target.get(null), /Note ID is invalid/],
+    [(target) => target.update('base', draft({ language: 'unsupported' })), /language is not supported/],
+    [(target) => target.update('base', draft({ name: 'n'.repeat(NOTE_LIMITS.nameCharacters + 1) })), /name must not exceed/],
+    [(target) => target.update('base', draft({ content: 'x'.repeat(NOTE_LIMITS.contentCharacters + 1) })), /content must not exceed/],
+    [(target) => target.update('base', draft({ tags: Array.from({ length: NOTE_LIMITS.tags + 1 }, (_, index) => String(index)) })), /more than/],
+    [(target) => target.update('base', draft({ tags: [false] })), /tags must contain only text/],
+    [(target) => target.update('base', draft({ language: 'richtext', content: 'not JSON' })), /not valid JSON/],
+    [(target) => target.deleteMany('base'), /Deleted Note IDs are invalid/],
+    [(target) => target.deleteMany([' ']), /Note ID is invalid/],
+    [(target) => target.deleteMany(Array(NOTE_LIMITS.notes + 1).fill('base')), /Deleted Note IDs are invalid/],
+    [(target) => target.replaceSnapshot({ schemaVersion: 2, notes: [] }), /Synced Notes data is invalid/],
+    [(target) => target.replaceSnapshot(snapshot([note('same'), note(' same ')])), /Synced Notes data is invalid/],
+    [(target) => target.replaceSnapshot(snapshot([note('bad', { updatedAt: 'invalid' })])), /Synced Notes data is invalid/],
+    [(target) => target.replaceSnapshot(snapshot([note('base')]), [{ id: 'base', deletedAt: timestamp }]), /Synced Note tombstones are invalid/],
+    [(target) => target.replaceSnapshot(snapshot([]), [{ id: 'x', deletedAt: 'bad' }]), /Synced Note tombstones are invalid/],
+    [(target) => target.replaceSnapshot(snapshot([]), [{ id: 'x', deletedAt: timestamp }, { id: ' x ', deletedAt: timestamp }]), /Synced Note tombstones are invalid/],
   ];
-  for (const operation of cases) {
-    const errors = [];
-    for (const target of [legacy, store]) {
-      try { await operation(target); } catch (error) { errors.push(error.message); }
-    }
-    assert.equal(errors.length, 2);
-    assert.equal(errors[1], errors[0]);
+  for (const [operation, error] of cases) {
+    await assert.rejects(async () => operation(store), error);
+    assert.deepEqual(store.exportSnapshot(), snapshot([note('base')]));
+    assert.deepEqual(store.exportTombstones(), []);
   }
-  assert.deepEqual(store.exportSnapshot(), snapshot([note('base')]));
 });
 
 test('note and tombstone count limits are enforced without partial deletion', async (t) => {
@@ -357,20 +186,18 @@ test('failed row writes roll back entire transactions and do not poison the queu
   await store.close();
   await store.load();
   assert.equal(store.list().length, 2);
+  assert.equal(store.get('a').content, 'queue recovered');
 });
 
-test('SQLite tree backend keeps validation and persists tree changes without writing legacy JSON', async (t) => {
-  const { directory, store } = await workspace(t);
-  const legacyTree = await fs.readFile(path.join(directory, 'notes-tree.json'));
+test('SQLite tree backend keeps validation and persists queued tree changes across reopen', async (t) => {
+  const { store } = await workspace(t);
   await store.replaceSnapshot(snapshot([note('a'), note('b')]));
   const tree = store.createTreeStore();
+  assert.equal(tree, store.createTreeStore());
   await tree.load(['a', 'b']);
   await tree.move('b', 'a');
   await assert.rejects(tree.move('a', 'b'), /descendant/);
   const expected = tree.snapshot();
-  const bytes = await store.snapshotBytes();
-  assert.deepEqual((await SqliteNotesStore.decodeSnapshot(bytes, directory)).tree, expected);
-  assert.deepEqual(await fs.readFile(path.join(directory, 'notes-tree.json')), legacyTree);
   await store.close();
   await store.load();
   await tree.load(['a', 'b']);
@@ -433,76 +260,6 @@ test('bulk replacement rolls back failed installs and skips unchanged rows on re
   assert.deepEqual(store.exportSnapshot(), target);
 });
 
-test('optional tree backend propagates read/write failures without changing in-memory state', async () => {
-  let persisted = emptyTree();
-  let failWrite = false;
-  const tree = new NotesTreeStore('unused', {
-    read: async () => persisted,
-    write: async (value) => {
-      if (failWrite) throw new Error('backend unavailable');
-      persisted = value;
-    },
-  });
-  await tree.load(['a', 'b']);
-  const before = tree.snapshot();
-  failWrite = true;
-  await assert.rejects(tree.move('b', 'a'), /backend unavailable/);
-  assert.deepEqual(tree.snapshot(), before);
-  failWrite = false;
-  await tree.move('b', 'a');
-  assert.deepEqual(tree.snapshot(), persisted);
-  persisted = { schemaVersion: 5, nodes: [] };
-  await assert.rejects(tree.load(['a', 'b']), /tree data is invalid/);
-});
-
-test('SQLite bulk apply retains workspace journal recovery across a tree-write interruption', async (t) => {
-  const { directory, store } = await workspace(t);
-  const tree = store.createTreeStore();
-  const view = new NotesTreeViewStore(path.join(directory, 'notes-tree-view.json'));
-  await tree.load([]);
-  await view.load([]);
-  const coordinator = new NotesWorkspaceApplyCoordinator(directory, store, tree, view);
-  const target = {
-    notes: snapshot([note('a'), note('b')]), tombstones: [{ id: 'gone', deletedAt: timestamp }],
-    tree: { schemaVersion: 1, nodes: [
-      { noteId: 'b', parentId: null, order: 1024 },
-      { noteId: 'a', parentId: 'b', order: 1024 },
-    ] },
-  };
-  const replaceTree = tree.replaceSnapshot.bind(tree);
-  tree.replaceSnapshot = async () => { throw new Error('interrupted tree apply'); };
-  try { await assert.rejects(coordinator.replace(target), /interrupted tree apply/); }
-  finally { tree.replaceSnapshot = replaceTree; }
-  await store.close();
-  await store.load();
-  await tree.load(['a', 'b']);
-  await coordinator.recover();
-  assert.deepEqual(store.exportSnapshot(), target.notes);
-  assert.deepEqual(store.exportTombstones(), target.tombstones);
-  assert.deepEqual(tree.snapshot(), target.tree);
-  await coordinator.recover();
-  assert.equal(await store.recoverPendingApply(), false);
-  await assert.rejects(fs.stat(path.join(directory, '.notes-workspace-apply.json')), { code: 'ENOENT' });
-});
-
-test('backup captures committed WAL content as a standalone database and cleans up on failure', async (t) => {
-  const { directory, store } = await workspace(t);
-  store.database.pragma('wal_autocheckpoint = 0');
-  const created = await store.create();
-  await store.update(created.id, draft({ content: 'committed only in WAL' }));
-  assert.ok((await fs.stat(`${store.databasePath}-wal`)).size > 0);
-  const bytes = await store.snapshotBytes();
-  assert.equal(bytes.subarray(0, 16).toString(), 'SQLite format 3\0');
-  assert.equal(bytes[18], 1, 'standalone snapshot uses rollback-journal format');
-  assert.equal((await SqliteNotesStore.decodeSnapshot(bytes, directory)).notes.notes[0].content, 'committed only in WAL');
-  const backup = store.database.backup;
-  store.database.backup = async () => { throw new Error('backup interrupted'); };
-  try { await assert.rejects(store.snapshotBytes(), /backup interrupted/); }
-  finally { store.database.backup = backup; }
-  assert.equal((await fs.readdir(directory)).some((name) => /^\.notes-(snapshot|import)-/.test(name)), false);
-  assert.equal(store.get(created.id).content, 'committed only in WAL');
-});
-
 test('committed WAL survives process termination without an explicit close', async (t) => {
   const { directory, store } = await workspace(t);
   await store.close();
@@ -522,65 +279,41 @@ test('committed WAL survives process termination without an explicit close', asy
   assert.deepEqual(store.exportSnapshot(), snapshot([note('durable')]));
 });
 
-test('existing corrupt, empty, or foreign databases fail closed without consulting legacy data', async (t) => {
+test('existing corrupt, empty, or foreign databases fail closed without replacement', async (t) => {
   for (const contents of [Buffer.from('not SQLite'), Buffer.alloc(0)]) {
-    const { directory, store } = await workspace(t, false);
-    const legacy = await legacyWorkspace(directory);
-    await legacy.notes.replaceSnapshot(snapshot([note('legacy')]));
+    const { store } = await workspace(t, false);
     await fs.writeFile(store.databasePath, contents);
     await assert.rejects(store.load());
     assert.throws(() => store.list(), /not open/);
     assert.deepEqual(await fs.readFile(store.databasePath), contents);
-    assert.deepEqual(legacy.notes.exportSnapshot(), snapshot([note('legacy')]));
   }
   const { store } = await workspace(t, false);
-  const db = new Database(store.databasePath);
-  db.exec('CREATE TABLE foreign_data (secret TEXT)');
-  db.close();
+  mutateDatabase(store.databasePath, (db) => db.exec('CREATE TABLE foreign_data (secret TEXT)'));
   await assert.rejects(store.load(), /schema/);
+  assert.throws(() => store.list(), /not open/);
 });
 
 test('symlink database paths and orphan recovery files are rejected', async (t) => {
-  const { directory, store } = await workspace(t, false);
-  const outside = path.join(directory, 'unrelated');
+  const linked = await workspace(t, false);
+  const outside = path.join(linked.directory, 'unrelated');
   await fs.writeFile(outside, 'untouched');
-  await fs.symlink(outside, store.databasePath);
-  await assert.rejects(store.load(), /regular file/);
+  await fs.symlink(outside, linked.store.databasePath);
+  await assert.rejects(linked.store.load(), /regular file/);
   assert.equal(await fs.readFile(outside, 'utf8'), 'untouched');
-  await fs.unlink(store.databasePath);
-  await fs.writeFile(`${store.databasePath}-wal`, 'orphan');
-  await assert.rejects(store.load(), /recovery files remain/);
-  await assert.rejects(fs.stat(store.databasePath), { code: 'ENOENT' });
+
+  const orphaned = await workspace(t, false);
+  await fs.writeFile(`${orphaned.store.databasePath}-wal`, 'orphan');
+  await assert.rejects(orphaned.store.load(), /recovery files remain/);
+  await assert.rejects(fs.stat(orphaned.store.databasePath), { code: 'ENOENT' });
 });
 
-test('malformed legacy notes prevent publishing an incomplete migration', async (t) => {
-  const { directory, store } = await workspace(t, false);
-  const legacy = await legacyWorkspace(directory);
-  await legacy.notes.replaceSnapshot(snapshot([note('a')]));
-  const name = `${createHash('sha256').update('a').digest('hex')}.json`;
-  await fs.writeFile(path.join(directory, 'notes-v4', name), '{');
-  await assert.rejects(store.load());
-  await assert.rejects(fs.stat(store.databasePath), { code: 'ENOENT' });
-});
-
-test('snapshot import bounds bytes, validates the header and removes temporary files on rejection', async (t) => {
-  const { directory, store } = await workspace(t);
-  assert.equal(NOTES_DATABASE_MAX_BYTES, 128 * 1024 * 1024);
-  await assert.rejects(SqliteNotesStore.decodeSnapshot(Buffer.alloc(NOTES_DATABASE_MAX_BYTES + 1), directory), /128 MiB/);
-  await assert.rejects(SqliteNotesStore.decodeSnapshot(Buffer.from('SQLite format 3\0'), directory), /invalid/);
-  await assert.rejects(SqliteNotesStore.decodeSnapshot(Buffer.alloc(512), directory), /invalid/);
-  const bytes = await store.snapshotBytes();
-  const broken = Buffer.from(bytes);
-  broken.fill(0, 100);
-  await assert.rejects(SqliteNotesStore.decodeSnapshot(broken, directory));
-  assert.equal((await fs.readdir(directory)).some((name) => name.startsWith('.notes-import-')), false);
-});
-
-test('snapshot import rejects unapproved schemas, executable objects, metadata, and invalid rows', async (t) => {
-  const { directory, store } = await workspace(t);
+test('database decoding rejects unapproved schemas, executable objects, metadata, and invalid rows', async (t) => {
+  const { store } = await workspace(t);
   await store.replaceSnapshot(snapshot([note('a')]));
   await store.createTreeStore().load(['a']);
-  const bytes = await store.snapshotBytes();
+  const expectedTree = store.createTreeStore().snapshot();
+  await store.close();
+  const bytes = await fs.readFile(store.databasePath);
   const mutations = [
     (db) => db.exec('CREATE TABLE preferences (token TEXT)'),
     (db) => db.exec('CREATE VIEW arbitrary_view AS SELECT load_extension(\'untrusted\')'),
@@ -596,6 +329,7 @@ test('snapshot import rejects unapproved schemas, executable objects, metadata, 
     (db) => db.prepare('UPDATE notes SET data = ?').run(JSON.stringify(note('a', { language: 'unsupported' }))),
     (db) => db.prepare('UPDATE notes SET data = ?').run(JSON.stringify(note('a', { createdAt: 'bad' }))),
     (db) => db.prepare('UPDATE notes SET data = ?').run(Buffer.alloc(16)),
+    (db) => db.prepare('UPDATE notes SET data = ?').run('x'.repeat(8 * 1024 * 1024 + 1)),
     (db) => db.prepare('INSERT INTO tombstones VALUES (?, ?)').run('a', timestamp),
     (db) => db.prepare('INSERT INTO tombstones VALUES (?, ?)').run('deleted', 'bad'),
     (db) => db.prepare('UPDATE tree SET sort_order = ?').run(-1),
@@ -603,11 +337,16 @@ test('snapshot import rejects unapproved schemas, executable objects, metadata, 
     (db) => db.prepare('UPDATE tree SET position = ?').run(3),
   ];
   for (const mutation of mutations) {
-    const malformed = await mutatedSnapshot(directory, bytes, mutation);
-    await assert.rejects(SqliteNotesStore.decodeSnapshot(malformed, directory));
-    assert.equal((await fs.readdir(directory)).some((name) => name.startsWith('.notes-import-')), false);
+    const candidate = await workspace(t, false);
+    await fs.writeFile(candidate.store.databasePath, bytes);
+    mutateDatabase(candidate.store.databasePath, mutation);
+    await assert.rejects(candidate.store.load());
+    assert.throws(() => candidate.store.list(), /not open/);
   }
+  await store.load();
   assert.deepEqual(store.exportSnapshot(), snapshot([note('a')]));
+  await store.createTreeStore().load(['a']);
+  assert.deepEqual(store.createTreeStore().snapshot(), expectedTree);
 });
 
 test('close waits for queued writes, is idempotent, and rejects operations until reopened', async (t) => {

@@ -11,7 +11,6 @@ import type {
   NotesWorkspaceDelta,
 } from '../../shared/types';
 import type { NoteTombstone, NotesSnapshot } from './notesStore';
-import { NotesStore } from './notesStore';
 import { NotesTreeStore } from './notesTreeStore';
 import { NotesTreeViewStore } from './notesTreeViewStore';
 
@@ -30,6 +29,12 @@ export interface NotesWorkspaceApplyInput {
   notes: NotesSnapshot;
   tombstones: NoteTombstone[];
   tree: NotesTreeSnapshot;
+}
+
+export interface NotesWorkspaceNotesStore {
+  exportSnapshot(): NotesSnapshot;
+  exportTombstones(): NoteTombstone[];
+  replaceSnapshot(value: unknown, tombstoneValue?: unknown): Promise<void>;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -110,7 +115,7 @@ export class NotesWorkspaceApplyCoordinator {
 
   constructor(
     userDataPath: string,
-    private readonly notesStore: NotesStore,
+    private readonly notesStore: NotesWorkspaceNotesStore,
     private readonly treeStore: NotesTreeStore,
     private readonly treeViewStore: NotesTreeViewStore,
   ) {
@@ -153,7 +158,7 @@ export class NotesWorkspaceApplyCoordinator {
       const nextNotes = this.notesStore.exportSnapshot();
       const nextTombstones = this.notesStore.exportTombstones();
       if (notesStateSha256(nextNotes, nextTombstones) !== journal.targetNotesSha256) {
-        throw new Error('The incremental Notes apply did not reach its target state.');
+        throw new Error('The Notes apply did not reach its target state.');
       }
       const activeIds = nextNotes.notes.map((note) => note.id);
       const nextTree = await this.treeStore.replaceSnapshot(journal.tree, activeIds);
@@ -170,10 +175,6 @@ export class NotesWorkspaceApplyCoordinator {
   }
 
   private async recoverUnlocked(): Promise<void> {
-    // A failed apply can leave its durable Notes manifest committed while the
-    // in-memory store still describes the previous state. Finish that manifest
-    // before deciding whether the workspace journal reached its target.
-    await this.notesStore.recoverPendingApply();
     const journal = await this.readJournal();
     if (!journal) return;
     const notes = this.notesStore.exportSnapshot();
