@@ -1483,7 +1483,7 @@ export interface NotesServerSettingsView extends Omit<NotesServerSettingsDraft, 
   setupComplete: boolean; configured: boolean; hasPassword: boolean; hasPrivateKey: boolean; hasPassphrase: boolean; instanceId?: string;
 }
 export interface NotesServerStatus {
-  connected: boolean; version?: string; instanceId?: string; revision?: number; pendingDrafts: number; pendingRequests: number; message: string;
+  connected: boolean; version?: string; instanceId?: string; revision?: number; pendingDrafts: number; pendingRequests: number; message: string; upgradeBlocked?: boolean;
 }
 export interface NotesServerApi {
   listHosts(): Promise<NotesServerHostOption[]>;

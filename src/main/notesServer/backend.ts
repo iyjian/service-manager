@@ -107,6 +107,7 @@ export class RemoteNotesBackend {
   private drafts = new Map<string, SavedDraft>();
   private directory = '';
   private message = 'Disconnected';
+  private upgradeBlocked = false;
 
   constructor(
     readonly deployment: NotesServerDeployment,
@@ -123,7 +124,41 @@ export class RemoteNotesBackend {
       pendingDrafts: this.drafts.size,
       pendingRequests: this.pendingRequest ? 1 : 0,
       message: this.message,
+      upgradeBlocked: this.upgradeBlocked,
     };
+  }
+
+  /** Startup gate: a configured server must run the bundled version before Notes unlocks. */
+  async ensureUpgraded(): Promise<void> {
+    // Bypasses the upgrade gate so a successful deploy can unlock the queue.
+    const work = this.queue.then(async () => {
+      await this.initialize();
+      if (!this.deployment.settings.setupComplete) return;
+      try {
+        await this.deployment.health(0, true);
+        this.upgradeBlocked = false;
+      } catch (error) {
+        this.blockForUpgrade(error);
+        return;
+      }
+      try { await this.refresh(); }
+      catch (error) {
+        if ((error as { upgradeRequired?: boolean }).upgradeRequired) { this.blockForUpgrade(error); return; }
+        const conflict = (error as { status?: number }).status === 409;
+        this.connected = conflict;
+        this.message = conflict ? 'Conflict · local drafts preserved' : 'Disconnected · cached Notes remain available';
+        this.publish();
+      }
+    });
+    this.queue = work.catch(() => undefined);
+    return work;
+  }
+
+  private blockForUpgrade(error: unknown): void {
+    this.upgradeBlocked = true;
+    this.connected = false;
+    this.message = `Notes Server upgrade failed: ${(error as Error).message} Deploy again in Settings → Notes.`;
+    this.publish();
   }
 
   private publish(): void { this.changed(this.status()); }
@@ -173,6 +208,7 @@ export class RemoteNotesBackend {
   }
 
   workspace(): NotesWorkspaceSnapshot {
+    if (this.upgradeBlocked) throw new Error(this.message);
     return {
       notes: this.store.list().map(({ content: _content, ...note }) => ({ ...note, tags: [...note.tags] })),
       tree: this.tree.snapshot(),
@@ -312,7 +348,10 @@ export class RemoteNotesBackend {
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
-    const work = this.queue.then(operation);
+    const work = this.queue.then(() => {
+      if (this.upgradeBlocked) throw new Error(this.message);
+      return operation();
+    });
     this.queue = work.catch(() => undefined);
     return work;
   }
@@ -323,6 +362,7 @@ export class RemoteNotesBackend {
       const replay = await this.refresh();
       return replay ?? await this.readCompleted();
     } catch (error) {
+      if ((error as { upgradeRequired?: boolean }).upgradeRequired) { this.blockForUpgrade(error); throw error; }
       const conflict = (error as { status?: number }).status === 409;
       this.connected = conflict;
       this.message = conflict ? 'Conflict · local drafts preserved' : 'Disconnected · pending requests and local drafts are preserved';
@@ -403,6 +443,7 @@ export class RemoteNotesBackend {
       if (!mutation) {
         try { if (refresh || !this.current) await this.refresh(); }
         catch (error) {
+          if ((error as { upgradeRequired?: boolean }).upgradeRequired) { this.blockForUpgrade(error); throw error; }
           const conflict = (error as { status?: number }).status === 409;
           this.connected = conflict;
           this.message = conflict ? 'Conflict · local drafts preserved' : 'Disconnected · cached Notes remain available';
@@ -448,6 +489,7 @@ export class RemoteNotesBackend {
         this.publish();
         return result;
       } catch (error) {
+        if ((error as { upgradeRequired?: boolean }).upgradeRequired) { this.blockForUpgrade(error); throw error; }
         const rejected = isRejectedWrite('/v1/transactions', error);
         if (!rejected) {
           await this.apply(before);

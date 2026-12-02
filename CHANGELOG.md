@@ -2,6 +2,14 @@
 
 All notable changes to Service Manager are documented in this file. The newest releases are listed first.
 
+## [0.3.105] - 2026-12-01
+
+### Changed
+- Notes Server upgrades are now mandatory: a configured server is upgraded automatically at startup, and Notes stays locked with a clear error until the bundled version is deployed. Servers already on the current version skip the upgrade.
+
+### Fixed
+- Notes Server deployment and upgrades no longer fail on unstable SSH connections when a large upload finishes transferring but its completion signal is lost.
+
 ## [0.3.104] - 2026-11-30
 
 ### Changed

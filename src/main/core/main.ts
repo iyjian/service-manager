@@ -3010,6 +3010,8 @@ app.whenReady()
       },
     });
 
+    // A configured Notes Server must run the bundled version; upgrade before use.
+    if (notesServerSettings.setupComplete) void remoteNotes.ensureUpgraded();
 
     const sqlCredentialsStore = new SqlCredentialsStore({
       filePath: path.join(app.getPath('userData'), 'sql-login.json'),

@@ -515,3 +515,19 @@ test('an existing enabled server profile upgrades its completion flag without ex
  assert.equal(restored.view().enabled, undefined); assert.equal(restored.view().setupComplete, true);
  await assert.rejects(restored.save({}), /cannot be replaced/);
 });
+
+test('a failed startup upgrade locks Notes reads and writes until a successful re-check', async t => {
+ const f = await fixture(t);
+ f.deployment.health = async () => { throw Object.assign(new Error('Notes Server upgrade required.'), { upgradeRequired: true }); };
+ await f.backend.ensureUpgraded();
+ assert.equal(f.backend.status().upgradeBlocked, true);
+ assert.equal(f.backend.status().connected, false);
+ assert.throws(() => f.backend.workspace(), /upgrade failed/);
+ await assert.rejects(f.backend.run(async () => 'read'), /upgrade failed/);
+ await assert.rejects(f.backend.create({ parentId: null }), /upgrade failed/);
+ f.deployment.health = async () => ({ protocol: 1, version: 'test', instanceId: 'instance', revision: 1 });
+ await f.backend.ensureUpgraded();
+ assert.equal(f.backend.status().upgradeBlocked, false);
+ assert.equal(f.backend.status().connected, true);
+ assert.equal(f.backend.workspace().notes.length, 1);
+});

@@ -87,12 +87,13 @@ export class NotesServerDeployment {
       }
     }
   }
-  async health(requiredVaultSchema = 0): Promise<ServerHealth> {
+  async health(requiredVaultSchema = 0, forceUpgrade = false): Promise<ServerHealth> {
     let health = await this.api<ServerHealth>('/v1/health');
     if (health.protocol !== 1 || typeof health.instanceId !== 'string' || !Number.isSafeInteger(health.revision)) throw new Error('Unsupported Notes Server protocol.');
-    if (this.settings.setupComplete && this.settings.instanceId === health.instanceId
-      && !this.upgradeAttempted && (olderVersion(health.version, this.version)
-        || (health.version === this.version && (health.vaultSchema ?? 0) < requiredVaultSchema))) {
+    const owned = this.settings.setupComplete && this.settings.instanceId === health.instanceId;
+    const outdated = (): boolean => olderVersion(health.version, this.version)
+      || (health.version === this.version && (health.vaultSchema ?? 0) < requiredVaultSchema);
+    if (owned && outdated() && (forceUpgrade || !this.upgradeAttempted)) {
       this.upgradeAttempted = true;
       await this.deploy();
       const updated = await this.api<ServerHealth>('/v1/health');
@@ -101,6 +102,14 @@ export class NotesServerDeployment {
         throw new Error('Notes Server upgrade verification failed.');
       }
       health = updated;
+    }
+    // Older servers are never accepted: the current client requires the bundled
+    // schema and semantic writes. Fail closed so callers lock instead of degrading.
+    if (owned && outdated()) {
+      const message = olderVersion(health.version, this.version)
+        ? 'Notes Server upgrade required. Deploy the current version in Settings → Notes.'
+        : 'The remote Vault format is outdated. Deploy the current Notes Server in Settings, then retry.';
+      throw Object.assign(new Error(message), { upgradeRequired: true });
     }
     if (requiredVaultSchema > 0 && (!Number.isSafeInteger(health.vaultSchema) || health.vaultSchema! < requiredVaultSchema)) {
       throw new Error('The remote Vault format is outdated. Deploy the current Notes Server in Settings, then retry.');

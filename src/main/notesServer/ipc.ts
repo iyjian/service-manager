@@ -76,9 +76,15 @@ export function registerNotesServerIpc(options: {
       if (action === 'restart' || action === 'stop') deployment.cancel();
       await backend.idle();
       if (action === 'test') return await deployment.test();
-      if (action === 'deploy') return await deployment.deploy();
+      if (action === 'deploy') {
+        const result = await deployment.deploy();
+        await backend.ensureUpgraded();
+        return result;
+      }
       if (action === 'start' || action === 'stop' || action === 'restart' || action === 'logs') {
-        return await deployment.control(action);
+        const result = await deployment.control(action);
+        if (action === 'start' || action === 'restart') await backend.ensureUpgraded();
+        return result;
       }
       if (action === 'backup') {
         const result = await dialog.showSaveDialog({ title: 'Download Notes Server Backup', defaultPath: 'notes-server-backup.sqlite3' });
@@ -98,7 +104,7 @@ export function registerNotesServerIpc(options: {
           return 'Drafts recovered. Conflicting edits were saved as separate Notes.';
         }
         progress('Connecting to the Notes Server workspace…');
-        const health = await deployment.health();
+        const health = await deployment.health(0, true);
         const workspace = await deployment.api<RemoteWorkspace>('/v1/workspace');
         if (workspace.instanceId !== health.instanceId || workspace.revision !== health.revision) {
           throw new Error('The Notes Server workspace changed while connecting. Retry.');
@@ -107,7 +113,8 @@ export function registerNotesServerIpc(options: {
           throw new Error('The server database identity changed.');
         }
         await backend.initialize();
-        await backend.run(async () => undefined, false, true);
+        if (settings.setupComplete) await backend.ensureUpgraded();
+        else await backend.run(async () => undefined, false, true);
         if (settings.setupComplete) await backend.reconnectDrafts();
         backend.assertNoDrafts();
         await settings.completeSetup(health.instanceId);

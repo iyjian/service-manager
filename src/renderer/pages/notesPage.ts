@@ -818,7 +818,7 @@ export class NotesPage {
   private updateCloudStatus(): void {
     const state = this.notesServerState;
     this.cloudStatus.classList.remove('hidden');
-    this.cloudStatus.textContent = `Notes Server · ${state?.connected ? 'Connected' : 'Disconnected'}${state?.pendingDrafts ? ` · ${state.pendingDrafts} local draft(s)` : ''}${state?.pendingRequests ? ' · unconfirmed write' : ''}`;
+    this.cloudStatus.textContent = `Notes Server · ${state?.upgradeBlocked ? 'Upgrade required' : state?.connected ? 'Connected' : 'Disconnected'}${state?.pendingDrafts ? ` · ${state.pendingDrafts} local draft(s)` : ''}${state?.pendingRequests ? ' · unconfirmed write' : ''}`;
     this.cloudStatus.title = state?.message ?? 'Connecting to Notes Server…';
   }
 
@@ -839,6 +839,7 @@ export class NotesPage {
       this.syncMessage.title = this.syncMessage.textContent;
       this.syncBanner.classList.toggle('hidden', !this.syncMessage.textContent);
       this.newButton.disabled = !state.connected || this.creating;
+      if (state.connected && !this.loaded && !this.loadPromise) void this.ensureLoaded();
       if (state.connected) {
         const changed = this.serverRevision !== state.revision;
         if (this.notes.some(note => this.isDirty(note.id))) await this.flushAllPendingSaves();

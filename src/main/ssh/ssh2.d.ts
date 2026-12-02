@@ -47,9 +47,13 @@ declare module 'ssh2' {
     on(event: 'data', listener: (data: Buffer | string) => void): this;
   }
 
+  export interface SFTPWriteStream extends Writable {
+    bytesWritten: number;
+  }
+
   export interface SFTPWrapper {
     createReadStream(path: string): Readable;
-    createWriteStream(path: string, options?: { mode?: number }): Writable;
+    createWriteStream(path: string, options?: { mode?: number }): SFTPWriteStream;
     end(): void;
   }
 

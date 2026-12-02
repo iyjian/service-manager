@@ -84,14 +84,16 @@ test('automatic upgrade verification rejects a changed database identity', async
   await assert.rejects(deployment.health(), /upgrade verification failed/);
 });
 
-test('failed automatic upgrades are attempted once per launch and cannot claim success', async t => {
+test('failed automatic upgrades fail closed and only retry when forced', async t => {
   const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.91', false);
   t.mock.method(deployment, 'api', async () => ({ version: '0.3.90', protocol: 1, instanceId: 'instance', revision: 12 }));
   let upgrades = 0;
   t.mock.method(deployment, 'deploy', async () => { upgrades++; throw new Error('backup failed'); });
   await assert.rejects(deployment.health(), /backup failed/);
-  assert.equal((await deployment.health()).version, '0.3.90');
+  await assert.rejects(deployment.health(), /upgrade required/);
   assert.equal(upgrades, 1);
+  await assert.rejects(deployment.health(0, true), /backup failed/);
+  assert.equal(upgrades, 2);
 });
 
 test('schema-compatible rollback restores the program without overwriting newer note commits', async () => {

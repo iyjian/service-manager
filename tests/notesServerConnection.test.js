@@ -78,3 +78,59 @@ test('upload cannot report success when closed before finish', async () => {
   const rejected = assert.rejects(f.connection.write('/upload', Buffer.from('payload')), /closed before completion/);
   await tick(); stream.destroy(); await rejected;
 });
+
+test('upload succeeds when every byte is acknowledged but finish is lost', async () => {
+  const { Writable } = require('node:stream');
+  const payload = Buffer.from('payload');
+  const stream = new Writable({ write(_chunk, _encoding, _callback) {} });
+  stream.bytesWritten = payload.length;
+  let ended = false;
+  const f = fixture({ sftp(callback) { callback(null, { createWriteStream: () => stream, end() { ended = true; } }); } });
+  const pending = f.connection.write('/upload', payload);
+  await tick(); stream.destroy();
+  await pending;
+  assert.equal(ended, true);
+});
+
+test('upload still rejects when only part of the payload was acknowledged', async () => {
+  const { Writable } = require('node:stream');
+  const stream = new Writable({ write(_chunk, _encoding, _callback) {} });
+  stream.bytesWritten = 3;
+  const f = fixture({ sftp(callback) { callback(null, { createWriteStream: () => stream, end() {} }); } });
+  const rejected = assert.rejects(f.connection.write('/upload', Buffer.from('payload')), /closed before completion/);
+  await tick(); stream.destroy(); await rejected;
+});
+
+test('upload succeeds via remote verification when the completion signal is lost', async () => {
+  const { Writable } = require('node:stream');
+  const { createHash } = require('node:crypto');
+  const payload = Buffer.from('payload');
+  const digest = createHash('sha256').update(payload).digest('hex');
+  const stream = new Writable({ write(_chunk, _encoding, _callback) {} });
+  let ended = false;
+  const f = fixture({ sftp(callback) { callback(null, { createWriteStream: () => stream, end() { ended = true; } }); } });
+  f.client.exec = (_command, callback) => {
+    const out = new EventEmitter();
+    out.stderr = { resume() {} };
+    callback(null, out);
+    process.nextTick(() => { out.emit('data', Buffer.from(`${payload.length}\n${digest}  /upload\n`)); out.emit('close', 0); });
+  };
+  const pending = f.connection.write('/upload', payload);
+  await tick(); stream.destroy();
+  await pending;
+  assert.equal(ended, true);
+});
+
+test('upload rejects when remote verification finds a different file', async () => {
+  const { Writable } = require('node:stream');
+  const stream = new Writable({ write(_chunk, _encoding, _callback) {} });
+  const f = fixture({ sftp(callback) { callback(null, { createWriteStream: () => stream, end() {} }); } });
+  f.client.exec = (_command, callback) => {
+    const out = new EventEmitter();
+    out.stderr = { resume() {} };
+    callback(null, out);
+    process.nextTick(() => { out.emit('data', Buffer.from('3\n0000000000000000000000000000000000000000000000000000000000000000  /upload\n')); out.emit('close', 0); });
+  };
+  const rejected = assert.rejects(f.connection.write('/upload', Buffer.from('payload')), /closed before completion/);
+  await tick(); stream.destroy(); await rejected;
+});

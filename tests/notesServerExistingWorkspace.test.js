@@ -54,6 +54,7 @@ function harness({ setupComplete = false, failure, serverId = 'server' } = {}) {
         calls.push('run'); assert.equal(mutation, false); assert.equal(refresh, true);
         if (failure === 'run') fail(); await operation();
       },
+      ensureUpgraded: async () => { calls.push('ensureUpgraded'); if (failure === 'run') fail(); },
       reconnectDrafts: async () => { calls.push('reconnectDrafts'); if (failure === 'reconnectDrafts') fail(); },
     },
   });
@@ -110,7 +111,7 @@ test('restart cancels network waits before draining and never bypasses unfinishe
     const order = [];
     registerNotesServerIpc({ settings: {}, hosts: () => [],
       deployment: { cancel() { order.push('cancel'); }, control: async () => { order.push('restart'); return 'done'; } },
-      backend: { idle: async () => { order.push('idle'); if (blocked) throw Error('still finishing'); } },
+      backend: { idle: async () => { order.push('idle'); if (blocked) throw Error('still finishing'); }, ensureUpgraded: async () => { order.push('ensureUpgraded'); } },
     });
     const event = { sender: { isDestroyed: () => false, send() {} } };
     const action = handlers.get('notes-server:action')(event, 'restart');
@@ -121,7 +122,7 @@ test('restart cancels network waits before draining and never bypasses unfinishe
       assert.deepEqual(order, ['cancel', 'idle', 'cancel', 'idle']);
     } else {
       assert.equal(await action, 'done');
-      assert.deepEqual(order, ['cancel', 'idle', 'restart']);
+      assert.deepEqual(order, ['cancel', 'idle', 'restart', 'ensureUpgraded']);
     }
   }
 });

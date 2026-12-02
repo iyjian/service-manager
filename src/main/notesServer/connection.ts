@@ -1,4 +1,5 @@
 import { promises as fs } from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { Agent, request } from 'node:http';
 import type { Client, SFTPWrapper } from 'ssh2';
@@ -70,9 +71,22 @@ export class NotesServerConnection {
       let finished = false;
       stream.once('finish', () => { finished = true; });
       stream.once('error', () => reject(new Error('File upload failed.')));
-      stream.once('close', () => finished ? resolve() : reject(new Error('File upload closed before completion.')));
+      stream.once('close', () => {
+        if (finished || stream.bytesWritten === bytes.length) { resolve(); return; }
+        // Unstable links can drop the stream's completion signal after the server
+        // already stored the full file. Confirm size and content before failing.
+        this.verifyUpload(remote, bytes).then(resolve, () => reject(new Error('File upload closed before completion.')));
+      });
       stream.end(bytes);
     }); } finally { sftp.end(); }
+  }
+  private async verifyUpload(remote: string, bytes: Buffer): Promise<void> {
+    const digest = createHash('sha256').update(bytes).digest('hex');
+    const output = await this.exec(`wc -c < ${quote(remote)} && sha256sum ${quote(remote)}`);
+    const [sizeLine, hashLine] = output.split('\n');
+    if (Number(sizeLine?.trim()) !== bytes.length || hashLine?.trim().split(/\s+/)[0] !== digest) {
+      throw new Error('Uploaded file verification failed.');
+    }
   }
   async read(remote: string, max = 1024 * 1024): Promise<Buffer> { return this.bounded(() => this.readInternal(remote, max), 30_000); }
   private async readInternal(remote: string, max: number): Promise<Buffer> {
