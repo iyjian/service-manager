@@ -203,14 +203,8 @@ const serviceCommandEditorTheme = EditorView.theme({
     color: 'var(--color-fg-quaternary)',
     fontSize: '11px',
   },
-  '.cm-activeLine': {
-    backgroundColor: 'var(--color-bg-subtle)',
-  },
   '.cm-activeLineGutter': {
     backgroundColor: 'var(--color-bg-subtle)',
-  },
-  '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': {
-    backgroundColor: 'var(--color-focus-ring)',
   },
 }, { dark: false });
 

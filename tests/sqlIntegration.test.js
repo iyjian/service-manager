@@ -131,7 +131,7 @@ test('compiled SQL page uses the narrow main-process bridge and Service Manager 
     styles,
     /\.sql-value-json-editor \.cm-editor\{[^}]*font-size:calc\(var\(--sql-editor-font-size\)\*\.88889\)/,
   );
-  assert.match(styles, /\.sql-value-json-editor \.cm-selectionBackground/);
+  assert.match(styles, /\.sql-value-json-editor\{[^}]*--cm-selection-bg:/);
   assert.match(styles, /\.sql-value-html-frame\{[^}]*pointer-events:none/);
   assert.match(styles, /#sql-value-dialog\[data-mode=single\] \.sql-value-sql-panel\{[^}]*height:var\(--sql-value-sql-height,160px\)/);
   assert.doesNotMatch(styles, /\[data-mode=edit\]/);

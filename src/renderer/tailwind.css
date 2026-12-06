@@ -1,6 +1,32 @@
 @tailwind components;
 @tailwind utilities;
 
+/*
+ * CodeMirror selection-safety contract (applies to EVERY editor in the app).
+ * CodeMirror draws the selection on .cm-selectionLayer at z-index:-1, BELOW
+ * line backgrounds, and hides the native ::selection. An opaque
+ * .cm-activeLine background therefore erases the select-all highlight on
+ * the cursor line. Editors must theme these through the two variables
+ * below (override them on a wrapper scope); never write an opaque
+ * background on .cm-activeLine directly. The active-line variable must
+ * stay translucent (alpha < 1) or transparent.
+ * Kept OUTSIDE @layer so Tailwind's content purge cannot drop it and so it
+ * cannot be silently overridden by layered editor styles.
+ * Enforced by tests/codeMirrorSelection.test.js.
+ */
+:root {
+  --cm-active-line-bg: rgb(228 228 231 / 0.3);
+  --cm-selection-bg: rgb(59 130 246 / 0.3);
+}
+
+.cm-editor .cm-activeLine {
+  background-color: var(--cm-active-line-bg);
+}
+
+.cm-editor .cm-selectionBackground {
+  background-color: var(--cm-selection-bg) !important;
+}
+
 @layer components {
   body {
     @apply m-0 bg-zinc-50 font-sans text-zinc-700 antialiased;
@@ -952,12 +978,10 @@
     @apply border-r border-zinc-200 bg-zinc-50 text-zinc-400;
   }
 
-  .notes-content .cm-activeLine,
   .notes-content .cm-activeLineGutter {
     @apply bg-zinc-100;
   }
 
-  .notes-content .cm-selectionBackground,
   .notes-content .cm-content ::selection {
     @apply bg-blue-500/30;
   }
@@ -1049,7 +1073,10 @@
     @apply border-zinc-800 bg-zinc-950 text-zinc-600;
   }
 
-  .notes-content[data-theme='dark'] .cm-activeLine,
+  .notes-content[data-theme='dark'] {
+    --cm-active-line-bg: rgb(39 39 42 / 0.3);
+  }
+
   .notes-content[data-theme='dark'] .cm-activeLineGutter {
     @apply bg-zinc-900;
   }
@@ -5105,6 +5132,8 @@
   .sql-editor {
     @apply min-h-0 min-w-0 overflow-hidden;
     font-family: var(--sql-editor-font-family);
+    --cm-active-line-bg: transparent;
+    --cm-selection-bg: rgb(191 219 254);
   }
 
   .sql-editor .cm-editor {
@@ -5124,10 +5153,6 @@
     @apply border-r border-zinc-200 bg-zinc-50 text-zinc-400;
   }
 
-  .sql-editor .cm-activeLine {
-    background-color: transparent;
-  }
-
   .sql-editor .cm-activeLineGutter {
     @apply bg-zinc-100 text-zinc-600;
   }
@@ -5136,9 +5161,8 @@
     background-color: rgb(0 0 0 / 0.045);
   }
 
-  .sql-editor .cm-selectionBackground,
   .sql-editor .cm-content ::selection {
-    background-color: rgb(191 219 254) !important;
+    background-color: rgb(191 219 254);
   }
 
   .sql-editor .cm-tooltip-autocomplete {
@@ -5670,6 +5694,11 @@
     @apply h-full min-h-0;
   }
 
+  .sql-value-json-editor {
+    --cm-active-line-bg: rgb(239 246 255 / 0.3);
+    --cm-selection-bg: rgb(37 99 235 / 0.25);
+  }
+
   .sql-value-json-editor .cm-editor {
     @apply bg-white text-zinc-900 outline-none;
     font-size: calc(var(--sql-editor-font-size) * 0.8888889);
@@ -5688,15 +5717,12 @@
     @apply border-r border-zinc-200 bg-zinc-50 text-zinc-400;
   }
 
-  .sql-value-json-editor .cm-activeLine,
   .sql-value-json-editor .cm-activeLineGutter {
     @apply bg-blue-50/70;
   }
 
-  .sql-value-json-editor .cm-selectionBackground,
   .sql-value-json-editor .cm-content ::selection {
-    background-color: rgb(37 99 235) !important;
-    color: white !important;
+    background-color: rgb(37 99 235 / 0.25);
   }
 
   .sql-value-truncated {
