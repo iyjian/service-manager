@@ -8,7 +8,7 @@ Legacy local Notes files and legacy cloud Notes database objects are not read, i
 
 Notes Server setup is required before opening application panels. In the startup form, select an existing direct SSH Host or choose **Add New Host…**, then select **Save, Deploy & Connect**. The same encrypted, device-local configuration is available under **Settings → Notes** before setup. After setup, Settings shows the current Server Host and a Restart action; the active connection cannot be replaced.
 
-**Add Private Key** opens the shared Vault form with paste/import and an optional passphrase. Stored credentials are never returned to the renderer. Saved credentials use Electron secure storage and are excluded from configuration exports and S3 synchronization. Linux clients require a functioning secure keyring; plaintext credential fallback is not supported.
+Existing Vault keys can be selected during first-run setup, before any application panel has been opened. **Add Private Key** opens the shared Vault form with paste/import and an optional passphrase. Stored credentials are never returned to the renderer. Saved credentials use Electron secure storage and are excluded from configuration exports and S3 synchronization. Linux clients require a functioning secure keyring; plaintext credential fallback is not supported.
 
 The target must have Linux x64 or ARM64 with glibc compatible with Node.js 24, systemd user services, `tar`, `sha256sum`, and at least 512 MiB free. Enable lingering for the SSH account with `sudo loginctl enable-linger <username>` if preflight requests it. The application does not elevate privileges or install system packages. The server does not require an existing Node.js installation or outbound Internet access.
 

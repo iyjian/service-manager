@@ -45,15 +45,54 @@ function fixture(registry) {
     if (name === './appWindow' && parent?.filename === modulePath) return { APP_ICON_PATH: '/test/icon.png' };
     return original.call(this, name, parent, ...rest);
   };
-  let exports; try { exports = require(modulePath); } finally { Module._load = original; }
+  let exports, registerVaultIpc;
+  try {
+    exports = require(modulePath);
+    const vaultPath = require.resolve('../dist/main/vault/ipc');
+    delete require.cache[vaultPath];
+    ({ registerVaultIpc } = require(vaultPath));
+  } finally { Module._load = original; }
   const closed = [], created = [];
   const manager = new exports.PanelWindowManager({ registry, rendererWindows: surfaces,
     onSurfaceCreated: s => created.push(s), onSurfaceClosed: s => closed.push(s), canQuitImmediately: () => false,
     requestQuit() {}, startSync() {}, closeShortcut: () => false, requestCloseShortcut: async () => false, report: (_scope, e) => { throw e; },
   });
   const state = sender => handlers.get('panels:get-state')({ sender });
-  return { manager, handlers, surfaces, created, closed, state, validatePanelId: exports.validatePanelId };
+  return { manager, handlers, surfaces, created, closed, state, registerVaultIpc, validatePanelId: exports.validatePanelId };
 }
+
+test('first-run setup can list and add Vault keys before any panel exists, without trusting other windows or subframes', async () => {
+  const f = fixture();
+  const keys = [];
+  f.registerVaultIpc({
+    list: () => keys,
+    add: async name => { const key = { id: 'setup-key', name }; keys.push(key); return key; },
+  }, { trustedSender: id => f.manager.ownsSender(id), mutate: work => work(), changed: async () => {} });
+  const shell = f.manager.mainWindow.webContents;
+  shell.mainFrame = {};
+  const event = { sender: shell, senderFrame: shell.mainFrame };
+  try {
+    assert.equal(f.surfaces.size, 0);
+    assert.deepEqual(await f.handlers.get('vault:list')(event), []);
+    assert.deepEqual(await f.handlers.get('vault:add')(event, { name: 'Setup key', privateKey: 'test-only' }), { id: 'setup-key', name: 'Setup key' });
+    assert.deepEqual(await f.handlers.get('vault:list')(event), [{ id: 'setup-key', name: 'Setup key' }]);
+    const unknown = { id: 999, mainFrame: {} };
+    assert.throws(() => f.handlers.get('vault:list')({ sender: unknown, senderFrame: unknown.mainFrame }), /Unknown Vault window/);
+    assert.throws(() => f.handlers.get('vault:add')({ ...event, senderFrame: {} }, { name: 'Untrusted key' }), /Unknown Vault window/);
+    assert.equal(keys.length, 1);
+
+    f.manager.activate('hosts');
+    const panel = f.manager.mainWindow.contentView.children[0].webContents;
+    panel.mainFrame = {};
+    const panelEvent = { sender: panel, senderFrame: panel.mainFrame };
+    f.manager.detach('hosts');
+    assert.deepEqual(await f.handlers.get('vault:list')(panelEvent), keys);
+    assert.equal(f.manager.ownsSender(f.manager.primaryWindow().webContents.id), false);
+    panel.close();
+    assert.throws(() => f.handlers.get('vault:list')(panelEvent), /Unknown Vault window/);
+  } finally { f.manager.dispose(); }
+  assert.throws(() => f.handlers.get('vault:list')(event), /Unknown Vault window/);
+});
 
 test('all panels detach and merge the exact live view, without reloads or session disposal', () => {
   const f = fixture();

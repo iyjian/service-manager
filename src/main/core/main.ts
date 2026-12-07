@@ -2952,7 +2952,7 @@ app.whenReady()
     await privateKeyVault.load();
     await store.attachVault(privateKeyVault);
     registerVaultIpc(privateKeyVault, {
-      trustedSender: id => Boolean(rendererWindowForSender(id)),
+      trustedSender: id => panelWindows?.ownsSender(id) === true,
       mutate: mutateS3SharedData,
       changed: async (id, replaced) => {
         if (replaced) {

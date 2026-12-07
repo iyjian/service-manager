@@ -2,6 +2,11 @@
 
 All notable changes to Service Manager are documented in this file. The newest releases are listed first.
 
+## [0.3.106] - 2026-12-07
+
+### Fixed
+- Fixed private key selection and import in first-run Notes Server setup failing with “Unknown Vault window,” preventing the connection from being saved.
+
 ## [0.3.105] - 2026-12-01
 
 ### Changed

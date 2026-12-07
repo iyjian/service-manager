@@ -57,7 +57,7 @@ export class PanelWindowManager {
       if (options.closeShortcut(input)) { event.preventDefault(); this.mainWindow.close(); }
     });
     const authorize = (sender: WebContents): void => {
-      if (sender !== this.mainWindow.webContents && ![...this.entries.values()].some(entry => entry.view.webContents === sender)) {
+      if (!this.ownsSender(sender.id)) {
         throw new Error('Unknown panel window.');
       }
     };
@@ -77,6 +77,14 @@ export class PanelWindowManager {
       this.merge(entry?.id ?? this.registry.validate(id));
     });
     void this.mainWindow.loadURL(shellUrl).catch(error => options.report('panels:shell', error));
+  }
+  ownsSender(senderId: number): boolean {
+    if (this.disposed) return false;
+    if (!this.mainWindow.isDestroyed() && !this.mainWindow.webContents.isDestroyed()
+      && this.mainWindow.webContents.id === senderId) return true;
+    return [...this.entries.values()].some(entry =>
+      !entry.view.webContents.isDestroyed() && entry.view.webContents.id === senderId
+    );
   }
   private newWindow(title: string): BrowserWindow {
     return new BrowserWindow({ title, width: 1230, height: 820, minWidth: 900, minHeight: 620, icon: APP_ICON_PATH,
