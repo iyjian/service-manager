@@ -2,6 +2,14 @@
 
 All notable changes to Service Manager are documented in this file. The newest releases are listed first.
 
+## [0.3.107] - 2026-12-15
+
+### Added
+- Notes now previews Markdown as you type and reveals syntax when you edit a formatted passage. GitHub alerts appear as colored callouts.
+
+### Fixed
+- Linked badges no longer show stray Markdown, and remote image placeholders stay within the page when exported.
+
 ## [0.3.106] - 2026-12-07
 
 ### Fixed

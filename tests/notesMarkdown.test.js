@@ -140,6 +140,50 @@ test('safe Markdown rendering emits inert image placeholders and no loading elem
   assert.doesNotMatch(html, /<img|\ssrc\s*=|tracker\.test/i);
 });
 
+test('badge image nested in a link renders as a linked placeholder without leaking syntax', async () => {
+  const { renderMarkdownToSafeHtml } = await loadMarkdownTools();
+  const html = renderMarkdownToSafeHtml(
+    '[![CI](https://img.test/ci.svg)](https://ci.test/build) [![NPM](https://img.test/npm.svg)](https://npm.test/pkg)',
+  );
+
+  // Each badge is an anchor wrapping an inert image placeholder.
+  assert.match(html, /<a href="https:\/\/ci\.test\/build"[^>]*><span class="markdown-image-placeholder"/);
+  assert.match(html, /<a href="https:\/\/npm\.test\/pkg"[^>]*><span class="markdown-image-placeholder"/);
+  // No raw link/image delimiter fragments leak into the reading flow.
+  assert.doesNotMatch(html, /\]\(https?:/);
+  assert.doesNotMatch(html, /!\[/);
+  assert.doesNotMatch(html, /<img|\ssrc\s*=/i);
+});
+
+test('GitHub alerts render as distinct colored callouts without leaking markers', async () => {
+  const { renderMarkdownToSafeHtml } = await loadMarkdownTools();
+  const html = renderMarkdownToSafeHtml([
+    '> [!NOTE]',
+    '> note body',
+    '',
+    '> [!TIP]',
+    '> tip body',
+    '',
+    '> [!IMPORTANT]',
+    '> important body',
+    '',
+    '> [!WARNING]',
+    '> warning body',
+    '',
+    '> [!CAUTION]',
+    '> caution body',
+  ].join('\n'));
+
+  for (const type of ['note', 'tip', 'important', 'warning', 'caution']) {
+    assert.match(html, new RegExp(`markdown-alert markdown-alert-${type}`));
+  }
+  assert.match(html, /markdown-alert-title/);
+  assert.match(html, /note body/);
+  assert.match(html, /caution body/);
+  // Markers are consumed, not leaked as text.
+  assert.doesNotMatch(html, /\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]/);
+});
+
 test('safe Markdown rendering supports fences, quotes, lists, tasks, tables, and rules', async () => {
   const { renderMarkdownToSafeHtml } = await loadMarkdownTools();
   const html = renderMarkdownToSafeHtml([

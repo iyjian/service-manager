@@ -70,6 +70,39 @@
   font-display: swap;
 }
 
+/* Open Sans — bundled from Typora's default GitHub theme for 1:1 Markdown typography. */
+@font-face {
+  font-family: 'Open Sans';
+  src: url('../../assets/fonts/open-sans-regular.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Open Sans';
+  src: url('../../assets/fonts/open-sans-italic.woff2') format('woff2');
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Open Sans';
+  src: url('../../assets/fonts/open-sans-700.woff2') format('woff2');
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Open Sans';
+  src: url('../../assets/fonts/open-sans-700italic.woff2') format('woff2');
+  font-style: italic;
+  font-weight: 700;
+  font-display: swap;
+}
+
 :root {
   --color-bg-page: #fafafa;
   --color-bg-surface: #ffffff;

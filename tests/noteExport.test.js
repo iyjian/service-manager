@@ -192,3 +192,14 @@ test('Export byte sizes stay compact and stable', () => {
   assert.equal(formatByteSize(12_345), '12 KiB');
   assert.equal(formatByteSize(5 * 1_024 * 1_024), '5.0 MiB');
 });
+
+test('Export documents style remote-image placeholders as bounded boxes', () => {
+  for (const document of [
+    buildNoteShareDocument('Title', '<p>body</p>'),
+    buildNotePrintDocument('Title', '<p>body</p>'),
+  ]) {
+    assert.match(document, /\.markdown-image-placeholder\{[^}]*display:inline-flex/);
+    assert.match(document, /\.markdown-image-placeholder\{[^}]*border:1px solid/);
+    assert.match(document, /\.markdown-image-placeholder-status/);
+  }
+});

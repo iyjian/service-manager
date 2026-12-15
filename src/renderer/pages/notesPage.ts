@@ -45,6 +45,7 @@ import {
   type NotesFindMatch,
 } from '../models/notesFind.js';
 import { NotesRichTextEditor } from '../components/notesRichTextEditor.js';
+import { markdownLivePreview } from '../components/markdownLivePreview.js';
 import {
   applyMarkdownFormat,
   extractMarkdownOutline,
@@ -568,6 +569,7 @@ export class NotesPage {
   private readonly languageCompartment = new Compartment();
   private readonly themeCompartment = new Compartment();
   private readonly editorAttributesCompartment = new Compartment();
+  private readonly markdownPreviewCompartment = new Compartment();
   private codeEditor!: EditorView;
   private richTextEditor!: NotesRichTextEditor;
   private editorsMounted = false;
@@ -4154,6 +4156,7 @@ export class NotesPage {
         basicSetup,
         this.themeCompartment.of(editorThemeExtensions(this.editorTheme)),
         this.languageCompartment.of(noteLanguageExtension(language)),
+        this.markdownPreviewCompartment.of(language === 'markdown' ? markdownLivePreview() : []),
         EditorView.lineWrapping,
         this.editorAttributesCompartment.of(EditorView.contentAttributes.of({
           'aria-label': 'Note content',
@@ -4183,6 +4186,7 @@ export class NotesPage {
     this.codeEditor.dispatch({
       effects: [
         this.languageCompartment.reconfigure(noteLanguageExtension(language)),
+        this.markdownPreviewCompartment.reconfigure(language === 'markdown' ? markdownLivePreview() : []),
         this.editorAttributesCompartment.reconfigure(EditorView.contentAttributes.of({
           'aria-label': 'Note content',
           'aria-multiline': 'true',

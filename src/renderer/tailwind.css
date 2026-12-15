@@ -27,6 +27,54 @@
   background-color: var(--cm-selection-bg) !important;
 }
 
+/*
+ * Typora-style Markdown live preview — base typography (default GitHub theme).
+ * Scoped to the Markdown language so other code languages keep their mono
+ * editor. Specificity (0,3,0) outranks the generic `.notes-content .cm-*`
+ * rules; kept OUTSIDE @layer so it survives Tailwind's content purge.
+ * Element-level rendering (headings/code/quote/table widgets) is themed in
+ * components/markdownLivePreview.ts.
+ */
+.notes-content[data-language='markdown'] {
+  --cm-md-font: "Open Sans", "Clear Sans", "Helvetica Neue", Helvetica, Arial, "Segoe UI Emoji", "SF Pro", sans-serif;
+  --cm-active-line-bg: transparent;
+}
+
+.notes-content[data-language='markdown'] .cm-editor {
+  background-color: #ffffff;
+  color: #333333;
+  font-size: 16px;
+}
+
+.notes-content[data-language='markdown'] .cm-scroller {
+  font-family: var(--cm-md-font);
+  line-height: 1.6;
+  overflow-x: hidden;
+}
+
+.notes-content[data-language='markdown'] .cm-content {
+  font-family: var(--cm-md-font);
+  font-size: 16px;
+  color: #333333;
+  line-height: 1.6;
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 30px 30px 100px;
+  caret-color: #333333;
+}
+
+.notes-content[data-language='markdown'] .cm-line {
+  padding: 0 2px;
+}
+
+.notes-content[data-language='markdown'] .cm-gutters {
+  display: none;
+}
+
+.notes-content[data-language='markdown'] .cm-activeLineGutter {
+  background-color: transparent;
+}
+
 @layer components {
   body {
     @apply m-0 bg-zinc-50 font-sans text-zinc-700 antialiased;
