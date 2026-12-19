@@ -1,3 +1,4 @@
+import { registerMysql } from '../sql/mysqlIpc';
 import { remoteVault } from '../vault/remote';
 import { createNotesServerHost } from '../notesServer/hostSelection';
 import { registerClipboardHistory } from './clipboardHistory';
@@ -2252,6 +2253,10 @@ function registerIpcHandlers(): void {
       activeLlmModelRequests.delete(controller);
     }
   });
+  ipcMain.handle(IPC_CHANNELS.sqlSavedUser, (event, environment: unknown) => {
+    if (!panelWindows?.ownsPanel('sql', event.sender) || event.senderFrame !== event.sender.mainFrame) return '';
+    return getSqlRuntime().savedUser(environment);
+  });
   ipcMain.handle(IPC_CHANNELS.sqlAuthState, async (_event, environment: unknown) =>
     getSqlRuntime().getAuthState(environment)
   );
@@ -2297,6 +2302,7 @@ function registerIpcHandlers(): void {
     }
     await getSqlRuntime().deleteQuery(input.environment, input.id);
   });
+  registerMysql(sender => panelWindows?.ownsPanel('sql', sender) === true);
   ipcMain.handle(IPC_CHANNELS.sqlExecute, async (_event, input: unknown) => {
     if (!isRecord(input) || Object.keys(input).some((key) => !['environment', 'statement', 'options'].includes(key))) {
       throw new Error('The SQL execution request is invalid.');

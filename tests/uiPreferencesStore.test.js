@@ -26,6 +26,24 @@ async function createStore(t) {
   return { directory, filePath, store };
 }
 
+test('Notes spell check defaults off on upgrade and persists explicit opt-in and opt-out', async t => {
+  const { filePath, store } = await createStore(t);
+  const draft = { notesFontSize: 16, notesEditorTheme: 'dark' };
+  await fs.writeFile(filePath, JSON.stringify({ schemaVersion: 4, terminal: DEFAULT_TERMINAL_PREFERENCES,
+    notes: { fontSize: 16, editorTheme: 'dark', sidebarWidth: 310 } }));
+  await store.load();
+  assert.equal(store.get().notesSpellcheck === true, false);
+  assert.equal(store.get().notesSidebarWidth, 310);
+  for (const enabled of [true, false]) {
+    await store.save({ ...draft, notesSpellcheck: enabled });
+    const next = new UiPreferencesStore(filePath);
+    await next.load();
+    assert.equal(next.get().notesSpellcheck === true, enabled);
+    assert.equal(next.get().notesEditorTheme, 'dark');
+  }
+  assert.throws(() => normalizeUiPreferencesDraft({ ...draft, notesSpellcheck: 'true' }));
+});
+
 test('UI preferences use stable Notes defaults when the file is missing', async (t) => {
   const { filePath, store } = await createStore(t);
   await store.load();

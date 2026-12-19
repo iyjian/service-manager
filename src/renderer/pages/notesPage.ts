@@ -964,6 +964,7 @@ export class NotesPage {
     this.codeEditor.dom.addEventListener('click', this.handleMarkdownEditorClick);
     this.codeEditor.scrollDOM.addEventListener('scroll', this.syncMarkdownPreviewScroll, { passive: true });
     this.editorsMounted = true;
+    this.richTextEditor.setSpellcheck(notesSpellcheck);
   }
 
   private releaseEditorResources(): void {
@@ -1366,6 +1367,14 @@ export class NotesPage {
     if (this.sidebarWidth !== previousWidth) this.queueSidebarWidthSave();
     event.preventDefault();
   };
+
+  applySpellcheck(): void {
+    if (!this.editorsMounted) return;
+    this.richTextEditor.setSpellcheck(notesSpellcheck);
+    this.codeEditor.dispatch({
+      effects: this.editorAttributesCompartment.reconfigure(noteContentAttributes(this.editorLanguage)),
+    });
+  }
 
   applyEditorTheme(theme: 'light' | 'dark'): void {
     if (theme === this.editorTheme) {
@@ -4155,11 +4164,7 @@ export class NotesPage {
         this.themeCompartment.of(editorThemeExtensions(this.editorTheme)),
         this.languageCompartment.of(noteLanguageExtension(language)),
         EditorView.lineWrapping,
-        this.editorAttributesCompartment.of(EditorView.contentAttributes.of({
-          'aria-label': 'Note content',
-          'aria-multiline': 'true',
-          spellcheck: language === 'markdown' ? 'true' : 'false',
-        })),
+        this.editorAttributesCompartment.of(noteContentAttributes(language)),
         EditorView.updateListener.of((update) => {
           if (update.viewportChanged) this.queueInNoteFindRefresh();
           if ((!update.docChanged && !update.selectionSet) || this.replacingEditorDocument) return;
@@ -4183,11 +4188,7 @@ export class NotesPage {
     this.codeEditor.dispatch({
       effects: [
         this.languageCompartment.reconfigure(noteLanguageExtension(language)),
-        this.editorAttributesCompartment.reconfigure(EditorView.contentAttributes.of({
-          'aria-label': 'Note content',
-          'aria-multiline': 'true',
-          spellcheck: language === 'markdown' ? 'true' : 'false',
-        })),
+        this.editorAttributesCompartment.reconfigure(noteContentAttributes(language)),
       ],
     });
   }
@@ -4281,6 +4282,20 @@ export class NotesPage {
 }
 
 let page: NotesPage | undefined;
+let notesSpellcheck = false;
+
+function noteContentAttributes(language: NoteLanguage): Extension {
+  return EditorView.contentAttributes.of({
+    'aria-label': 'Note content',
+    'aria-multiline': 'true',
+    spellcheck: String(notesSpellcheck && language === 'markdown'),
+  });
+}
+
+export function applyNotesSpellcheck(enabled: boolean): void {
+  notesSpellcheck = enabled;
+  page?.applySpellcheck();
+}
 let flushListenerRegistered = false;
 
 export function applyNotesFontSize(fontSize: number): void {

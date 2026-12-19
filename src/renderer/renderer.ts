@@ -204,13 +204,14 @@ const serviceCommandEditorTheme = EditorView.theme({
     fontSize: '11px',
   },
   '.cm-activeLine': {
-    backgroundColor: 'var(--color-bg-subtle)',
+    // CodeMirror draws selections underneath the line background.
+    backgroundColor: 'rgb(0 0 0 / 5%)',
   },
   '.cm-activeLineGutter': {
     backgroundColor: 'var(--color-bg-subtle)',
   },
   '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': {
-    backgroundColor: 'var(--color-focus-ring)',
+    backgroundColor: '#b3d7ff',
   },
 }, { dark: false });
 

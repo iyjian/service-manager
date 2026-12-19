@@ -3,6 +3,7 @@ declare module 'ssh2' {
   import { Duplex, Readable, Writable } from 'node:stream';
 
   export interface ConnectConfig {
+    hostVerifier?: (key: Buffer) => boolean;
     host?: string;
     port?: number;
     username?: string;

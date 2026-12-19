@@ -13,7 +13,7 @@ async function loadNoteLanguageModules() {
   const highlightCommonJsEntry = dependencyRequire.resolve('@lezer/highlight');
   const highlightEsmEntry = path.join(path.dirname(highlightCommonJsEntry), 'index.js');
   const [notesPage, stateApi, languageApi, highlightApi] = await Promise.all([
-    import(path.join(distRenderer, 'pages', 'notesPage.js')),
+    import(pathToFileURL(path.join(distRenderer, 'pages', 'notesPage.js')).href),
     import('@codemirror/state'),
     import('@codemirror/language'),
     import(pathToFileURL(highlightEsmEntry).href),
@@ -70,7 +70,7 @@ test('Notes name input updates one rendered row and only debounces ranking while
 });
 
 test('Notes sidebar width clamp rounds finite pixels and enforces stable bounds', async () => {
-  const { clampNotesSidebarWidth } = await import(path.join(distRenderer, 'pages', 'notesPage.js'));
+  const { clampNotesSidebarWidth } = await import(pathToFileURL(path.join(distRenderer, 'pages', 'notesPage.js')).href);
 
   assert.equal(clampNotesSidebarWidth(Number.NaN), 280);
   assert.equal(clampNotesSidebarWidth(100), 240);
@@ -81,7 +81,7 @@ test('Notes sidebar width clamp rounds finite pixels and enforces stable bounds'
 });
 
 test('Notes save indicator only occupies a tree row while saving or after a failure', async () => {
-  const { noteSaveIndicatorState } = await import(path.join(distRenderer, 'pages', 'notesPage.js'));
+  const { noteSaveIndicatorState } = await import(pathToFileURL(path.join(distRenderer, 'pages', 'notesPage.js')).href);
 
   assert.equal(noteSaveIndicatorState(false, false), undefined);
   assert.equal(noteSaveIndicatorState(true, false), 'saving');
@@ -90,7 +90,7 @@ test('Notes save indicator only occupies a tree row while saving or after a fail
 });
 
 test('Notes delete confirmation compares subtree membership without rejecting harmless reorders', async () => {
-  const { sameNoteIdSet } = await import(path.join(distRenderer, 'pages', 'notesPage.js'));
+  const { sameNoteIdSet } = await import(pathToFileURL(path.join(distRenderer, 'pages', 'notesPage.js')).href);
 
   assert.equal(sameNoteIdSet(['root', 'child'], ['child', 'root']), true);
   assert.equal(sameNoteIdSet(['root', 'child'], ['root', 'other']), false);
@@ -102,7 +102,7 @@ test('Notes session tabs preserve order and choose the right adjacent surviving 
   const {
     noteTabFallbackAfterRemoval,
     reconcileOpenNoteIds,
-  } = await import(path.join(distRenderer, 'pages', 'notesPage.js'));
+  } = await import(pathToFileURL(path.join(distRenderer, 'pages', 'notesPage.js')).href);
   const active = new Set(['a', 'b', 'c', 'd']);
 
   assert.deepEqual(
@@ -138,7 +138,7 @@ test('Notes tree resolves before, inside, and after drops while rejecting self-d
   const {
     isValidNoteTreeParent,
     resolveNoteTreeDropPlacement,
-  } = await import(path.join(distRenderer, 'pages', 'notesPage.js'));
+  } = await import(pathToFileURL(path.join(distRenderer, 'pages', 'notesPage.js')).href);
   const nodes = [
     { noteId: 'root', parentId: null, order: 10 },
     { noteId: 'child', parentId: 'root', order: 10 },
@@ -167,7 +167,7 @@ test('Notes tree resolves before, inside, and after drops while rejecting self-d
 
 test('Note Language search keeps the product order and matches labels or useful aliases', async () => {
   const { NOTE_LANGUAGE_OPTIONS, filterNoteLanguageOptions } = await import(
-    path.join(distRenderer, 'pages', 'notesPage.js')
+    pathToFileURL(path.join(distRenderer, 'pages', 'notesPage.js')).href
   );
   assert.deepEqual(
     NOTE_LANGUAGE_OPTIONS.map(({ value, label }) => [value, label]),
@@ -194,7 +194,7 @@ test('Note Language search keeps the product order and matches labels or useful 
 });
 
 test('Note Language switch fences reject stale selection, edits, and workspace generations', async () => {
-  const { isNoteLanguageSwitchFenceCurrent } = await import(path.join(distRenderer, 'pages', 'notesPage.js'));
+  const { isNoteLanguageSwitchFenceCurrent } = await import(pathToFileURL(path.join(distRenderer, 'pages', 'notesPage.js')).href);
   const fence = {
     noteId: 'note-a',
     sourceLanguage: 'markdown',
@@ -219,7 +219,7 @@ test('Note Language filtering keeps exactly one preferred roving tab stop', asyn
   const {
     filterNoteLanguageOptions,
     noteLanguageRovingTabStop,
-  } = await import(path.join(distRenderer, 'pages', 'notesPage.js'));
+  } = await import(pathToFileURL(path.join(distRenderer, 'pages', 'notesPage.js')).href);
 
   assert.equal(noteLanguageRovingTabStop(filterNoteLanguageOptions(''), 'markdown'), 'markdown');
   assert.equal(noteLanguageRovingTabStop(filterNoteLanguageOptions('ts'), 'markdown'), 'typescript');

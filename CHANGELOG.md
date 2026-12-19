@@ -2,6 +2,23 @@
 
 All notable changes to Service Manager are documented in this file. The newest releases are listed first.
 
+## [0.3.107] - 2026-12-19
+
+### Changed
+- Spell checking in Notes is off by default, including after upgrades. Enable it for Markdown and rich text in Settings > Notes.
+
+### Fixed
+- Text selections remain visible on the active line in service start commands, code notes and SQL JSON values.
+
+### Added
+- Double-click a SQL favorite to sign in or connect directly.
+- MySQL restores open query tabs, unsaved edits and the selected tab when you reconnect. Drafts are encrypted locally for each connection and database.
+- Favorites stays visible alongside the Production and Development sign-in forms so you can switch connections directly.
+- Returning to Production or Development restores the saved username and shows a masked password. MySQL favorites also remember updated passwords after successful sign-in.
+- Choosing Production or Development from Favorites now waits for Sign in. Switching connections from the query workspace tries to sign in automatically. MySQL favorites save passwords with device encryption.
+- SQL now combines Production, Development and MySQL favorites in one connection picker. Browse tables and views on the left, review results below the editor and open saved queries on the right.
+- Connect over TCP/IP, a local socket or SSH and save direct MySQL queries encrypted on this device.
+
 ## [0.3.106] - 2026-12-07
 
 ### Fixed

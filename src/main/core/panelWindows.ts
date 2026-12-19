@@ -78,6 +78,9 @@ export class PanelWindowManager {
     });
     void this.mainWindow.loadURL(shellUrl).catch(error => options.report('panels:shell', error));
   }
+  ownsPanel(id: string, sender: WebContents): boolean {
+    return this.entries.get(id)?.view.webContents === sender;
+  }
   ownsSender(senderId: number): boolean {
     if (this.disposed) return false;
     if (!this.mainWindow.isDestroyed() && !this.mainWindow.webContents.isDestroyed()

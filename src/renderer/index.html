@@ -362,10 +362,40 @@
     </main>
 
     <main class="app-shell hidden" data-page="sql">
-      <section id="sql-page" class="sql-page" aria-label="SQL queries" data-environment="production">
+      <section id="mysql-login">
+        <aside>
+          <input type="search" aria-label="Search favorites" placeholder="Search favorites">
+          <strong>Favorites</strong>
+          <nav></nav>
+          <footer>
+            <button data-action="new" title="New connection"></button>
+            <button data-action="remove" title="Remove favorite"></button>
+            <button data-action="open" title="Open profile"></button>
+          </footer>
+        </aside>
+        <div class="connection-area">
+          <header>Enter connection details below, or choose a favorite</header>
+          <div class="connection-scroll">
+            <form autocomplete="off">
+              <div class="connection-tabs"></div>
+              <fieldset></fieldset>
+              <div class="connection-actions">
+                <div><button type="button" data-action="help">?</button><output></output></div>
+                <button type="submit" data-action="login">Connect</button>
+                <button type="button" data-action="add">Add to Favorites</button>
+                <button type="button" data-action="save">Save changes</button>
+                <button type="button" data-action="test">Test connection</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      </section>
+      <section id="sql-page" class="sql-page hidden" aria-label="SQL queries" data-environment="production">
         <header class="sql-page-head">
           <div class="sql-title-group">
-            <div class="sql-environment-tabs" role="tablist" aria-label="SQL environment">
+            <button id="sql-back" class="icon-btn" title="Back to connections" aria-label="Back to connections"><span data-lucide-icon="arrow-right"></span></button>
+            <select id="sql-connection" aria-label="Connection"></select>
+            <div class="sql-environment-tabs hidden" role="tablist" aria-label="SQL environment">
               <button id="sql-production-tab" type="button" role="tab" data-sql-environment="production" aria-selected="true">Production</button>
               <button id="sql-development-tab" type="button" role="tab" data-sql-environment="development" aria-selected="false">Development</button>
             </div>
@@ -388,6 +418,7 @@
               <span>Limit</span>
               <input id="sql-select-limit" type="number" min="1" max="10000" step="1" value="100" inputmode="numeric" aria-label="SELECT row limit" />
             </label>
+            <button id="sql-cancel" type="button" class="sql-session-action hidden">Cancel</button>
             <button id="sql-save-action" type="button" class="sql-session-action" data-action="save">
               <span>Save</span><kbd id="sql-save-shortcut">⌘S</kbd>
             </button>
@@ -416,11 +447,16 @@
               <input id="sql-login-password" class="input" type="password" autocomplete="current-password" maxlength="16384" required />
             </label>
             <p id="sql-login-error" class="sql-login-error hidden" role="alert"></p>
-            <button id="sql-login-submit" type="submit" class="btn btn-primary">Sign in</button>
+            <button id="sql-login-submit" type="submit" class="btn btn-primary" title="Leave both fields blank to use saved credentials">Sign in</button>
           </form>
         </section>
 
         <div id="sql-workspace" class="sql-workspace hidden">
+          <aside id="sql-objects">
+            <div><input type="search" placeholder="Filter" aria-label="Filter tables and views"><button title="Refresh objects" aria-label="Refresh objects"><span data-lucide-icon="rotate-ccw"></span></button></div>
+            <nav aria-label="Tables and views"></nav>
+            <section></section>
+          </aside>
           <aside id="sql-sidebar" class="sql-sidebar" aria-label="Saved queries">
             <div class="sql-sidebar-tools">
               <label class="sql-query-search">
@@ -446,6 +482,13 @@
           <div id="sql-sidebar-resizer" class="sql-sidebar-resizer" role="separator" aria-label="Resize SQL sidebar" aria-orientation="vertical" aria-controls="sql-sidebar sql-query-workspace" aria-valuemin="240" aria-valuemax="520" aria-valuenow="300" tabindex="0"></div>
 
           <section id="sql-query-workspace" class="sql-query-workspace" aria-label="SQL editor and results">
+            <div id="sql-modes">
+              <button data-view="structure">Structure</button>
+              <button data-view="content">Content</button>
+              <button data-view="indexes">Indexes</button>
+              <button data-view="definition">Table Info</button>
+              <button data-view="query" aria-pressed="true">Query</button>
+            </div>
             <div class="sql-query-toolbar">
               <div id="sql-query-tabs" class="sql-query-tabs" role="tablist" aria-label="Open SQL queries"></div>
             </div>
@@ -458,6 +501,11 @@
                   <span id="sql-result-meta"></span>
                 </div>
                 <div class="sql-results-export">
+                  <div id="sql-paging" class="hidden">
+                    <button title="Previous page" aria-label="Previous page"><span data-lucide-icon="chevron-left"></span></button>
+                    <span></span>
+                    <button title="Next page" aria-label="Next page"><span data-lucide-icon="chevron-right"></span></button>
+                  </div>
                   <button id="sql-export-button" type="button" class="sql-export-button" aria-haspopup="menu" aria-expanded="false" disabled>
                     <span data-lucide-icon="download" aria-hidden="true"></span>
                     <span>Export</span>
@@ -538,7 +586,7 @@
       </section>
     </dialog>
 
-    <main class="app-shell hidden" data-page="notes">
+    <main class="app-shell hidden" data-page="notes" spellcheck="false">
       <section class="notes-page" aria-label="Notes">
         <span id="note-save-status" class="notes-save-announcement" role="status" aria-live="polite" aria-atomic="true"></span>
         <aside id="notes-sidebar" class="notes-sidebar">
@@ -902,6 +950,10 @@
               <input id="notes-font-size" class="input" type="number" min="12" max="24" step="1" value="18" inputmode="numeric" aria-describedby="notes-font-size-unit" />
               <span id="notes-font-size-unit">px</span>
             </div>
+          </div>
+          <div class="settings-notes-card">
+            <label class="settings-notes-title" for="notes-spellcheck">Spell check</label>
+            <input id="notes-spellcheck" type="checkbox" role="switch" />
           </div>
           <div class="settings-notes-card">
             <label class="settings-notes-title" for="notes-editor-theme">Editor theme</label>

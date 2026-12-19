@@ -43,7 +43,7 @@ const SQL_SCHEMA_CACHE_TTL_MS = 5 * 60 * 1_000;
 const SQL_ENUM_COMMENT_PATTERN = String.raw`[0-9]+[[:space:]]*-[[:space:]]*[^0-9]+.*[0-9]+[[:space:]]*-[[:space:]]*[^0-9]+`;
 const SQL_MIN_SELECT_LIMIT = 1;
 
-const SQL_SCHEMA_TABLES_STATEMENT = `select table_name as tableName
+const SQL_SCHEMA_TABLES_STATEMENT = `select table_name as tableName, table_type as tableType
 from information_schema.tables
 where table_schema = database()
 order by table_name;`;
@@ -526,6 +526,13 @@ export class SqlRuntime {
     this.timeoutMs = options.timeoutMs ?? SQL_REQUEST_TIMEOUT_MS;
   }
 
+  public async savedUser(value: unknown): Promise<string> {
+    const environment = normalizeSqlEnvironment(value);
+    const store = this.options.credentialsStore;
+    if (!store.has(environment)) return '';
+    return (await store.reveal(environment)).userName;
+  }
+
   public async getAuthState(environmentValue: unknown): Promise<SqlAuthState> {
     const environment = normalizeSqlEnvironment(environmentValue);
     let session = this.sessions.get(environment);
@@ -755,7 +762,7 @@ export class SqlRuntime {
       if (!isRecord(row)) throw new SqlApiError('The SQL schema response is invalid.');
       const tableName = normalizeSchemaText(row.tableName, MAX_SCHEMA_IDENTIFIER_CHARACTERS);
       if (!tableName || tables.has(tableName)) continue;
-      tables.set(tableName, { name: tableName, columns: [] });
+      tables.set(tableName, { name: tableName, columns: [], ...(row.tableType === 'VIEW' ? {view:true} : {}) });
     }
 
     const tableNames = [...tables.keys()];
