@@ -2,12 +2,29 @@
 
 All notable changes to Service Manager are documented in this file. The newest releases are listed first.
 
+## [0.3.108] - 2026-12-19
+
+### Changed
+
+- SQL Favorites now has a darker background and a full-height divider separating it from the login form. The form no longer repeats the selected environment.
+- SQL Favorites lists Development first and selects it when the login page opens.
+- Kubernetes now centers connection progress and failures in larger text. The ellipsis blinks only while connecting or retrying.
+
+### Fixed
+
+- Kubernetes now shows the selected context immediately and reports API unavailability during retries.
+- Clicking a red power button now stops a failed service or tunnel and cancels pending tunnel retries.
+- Refreshing SQL tables and views now shows progress and completion feedback while keeping the current filter.
+- Restored table and view name completion for direct MySQL connections, including after refreshing the object list.
+
 ## [0.3.107] - 2026-12-19
 
 ### Changed
+
 - Spell checking in Notes is off by default, including after upgrades. Enable it for Markdown and rich text in Settings > Notes.
 
 ### Fixed
+
 - Text selections remain visible on the active line in service start commands, code notes and SQL JSON values.
 
 ### Added

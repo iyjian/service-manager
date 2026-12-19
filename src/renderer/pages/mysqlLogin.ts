@@ -82,7 +82,7 @@ export function setupLogin(root: HTMLElement, connected: (grid: Result, label:st
     nav.replaceChildren();
     const current = switcher.value;
     switcher.replaceChildren();
-    for (const id of ['production','development'] as const) {
+    for (const id of ['development','production'] as const) {
       const label = id === 'production' ? 'Production' : 'Development';
       switcher.add(new Option(label,id));
       if (!id.includes(search.value.toLowerCase())) continue;
@@ -319,7 +319,7 @@ export function setupLogin(root: HTMLElement, connected: (grid: Result, label:st
   };
   draw('tcp',{});
   refresh();
-  return async (i:number,auto:boolean) => {
+  const loadFavorite = async (i:number,auto:boolean) => {
     load(i);
     if (!auto || unsupported()) return;
     const pending = document.createElement('div');
@@ -333,4 +333,12 @@ export function setupLogin(root: HTMLElement, connected: (grid: Result, label:st
       if (document.getElementById('sql-page')!.classList.contains('hidden')) root.style.display = '';
     }
   };
+  function selectDefault() {
+    search.value = '';
+    selected = -1;
+    refresh();
+    if (root.dataset.remote !== 'development') choose('development');
+    updateSelection();
+  }
+  return { loadFavorite, selectDefault };
 }

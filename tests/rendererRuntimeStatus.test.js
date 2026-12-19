@@ -3,6 +3,25 @@ const { readFile } = require('node:fs/promises');
 const path = require('node:path');
 const test = require('node:test');
 
+const { pathToFileURL } = require('node:url');
+
+test('Failed tunnels and services offer Stop until stopped', async () => {
+  const status = await import(pathToFileURL(path.join(__dirname, '../dist/renderer/models/status.js')).href);
+  for (const [start, stop] of [
+    [status.canStartForward, status.canStopForward],
+    [status.canStartService, status.canStopService],
+  ]) {
+    for (const state of ['running', 'starting', 'error']) {
+      assert.equal(start(state), false);
+      assert.equal(stop(state), true);
+    }
+    assert.equal(start('stopping'), false);
+    assert.equal(stop('stopping'), false);
+    assert.equal(start('stopped'), true);
+    assert.equal(stop('stopped'), false);
+  }
+});
+
 async function readRendererSource() {
   return readFile(path.join(__dirname, '..', 'src', 'renderer', 'renderer.ts'), 'utf8');
 }

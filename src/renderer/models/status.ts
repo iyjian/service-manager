@@ -8,19 +8,19 @@ export function statusClass(status: ServiceStatus | TunnelStatus): string {
 }
 
 export function canStartService(status: ServiceStatus): boolean {
-  return status === 'stopped' || status === 'error';
+  return status === 'stopped';
 }
 
 export function canStopService(status: ServiceStatus): boolean {
-  return status === 'running' || status === 'starting';
+  return status === 'running' || status === 'starting' || status === 'error';
 }
 
 export function canStartForward(status: TunnelStatus): boolean {
-  return status === 'stopped' || status === 'error';
+  return status === 'stopped';
 }
 
 export function canStopForward(status: TunnelStatus): boolean {
-  return status === 'running' || status === 'starting';
+  return status === 'running' || status === 'starting' || status === 'error';
 }
 
 export function formatStatus(status: string): string {

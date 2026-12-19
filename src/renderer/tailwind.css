@@ -3033,6 +3033,24 @@
     @apply rounded-lg border border-dashed border-zinc-300 bg-zinc-50/70 px-3 py-2.5 text-[12.5px] text-zinc-500;
   }
 
+  .kubernetes-empty-state.kubernetes-connection-message {
+    @apply border-0 bg-transparent text-center text-2xl font-semibold text-zinc-800 dark:text-zinc-100;
+  }
+
+  .kubernetes-connecting-message::after {
+    content: '…';
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .kubernetes-connecting-message::after {
+      animation: kubernetes-ellipsis 1.2s ease-in-out infinite;
+    }
+  }
+
+  @keyframes kubernetes-ellipsis {
+    50% { opacity: 0.1; }
+  }
+
   .kubernetes-no-permission {
     @apply border-amber-200 bg-amber-50 text-amber-800;
   }
@@ -4723,19 +4741,22 @@
 
   #mysql-login {
     display:grid; grid-template-columns:200px minmax(0,1fr); overflow:hidden;
-    background:#ececec; color:#232323; font:13px/1.3 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;
-    border:1px solid #c6c6c6;
+    @apply border border-zinc-200 bg-zinc-50 text-zinc-900;
+    font-size:13px; line-height:1.3;
   }
-  #mysql-login aside { display:flex; flex-direction:column; background:#e3e6ea; border-right:1px solid #bbb; min-height:0; }
+  #mysql-login aside {
+    @apply flex min-h-0 flex-col bg-zinc-200;
+    border-right: 1px solid theme('colors.zinc.400');
+  }
   #mysql-login input:not([type=checkbox]) {
-    background:white; height:23px; padding:1px 5px; border:1px solid #bababa; border-radius:4px;
+    @apply border border-zinc-300 bg-white; height:23px; padding:1px 5px; border-radius:4px;
     min-width:0; box-shadow:inset 0 1px 2px #0000000c; flex:1;
   }
-  #mysql-login input:focus { outline:3px solid #65aaf7; }
+  #mysql-login input:focus { @apply outline outline-1 outline-blue-600; }
   #mysql-login aside input[type=search] { margin:9px; flex:none; border-radius:6px; }
   #mysql-login strong { padding:4px 12px; font-size:11px; color:#666; }
   #mysql-login nav { flex:1; overflow:auto; }
-  #mysql-login footer { display:flex; border-top:1px solid #bbb; }
+  #mysql-login footer { @apply flex border-t border-zinc-200; }
   #mysql-login svg { width:15px; height:15px; }
   #mysql-login button {
     background:white; box-shadow:0 1px 2px #0002; border:1px solid #ccc;
@@ -4748,7 +4769,8 @@
     background:transparent; box-shadow:none; border:0; border-radius:0; height:26px;
   }
   #mysql-login nav button { display:block; width:100%; text-align:left; overflow:hidden; text-overflow:ellipsis; border-left:4px solid; }
-  #mysql-login footer button { border-right:1px solid #bbb; }
+  #mysql-login footer button { @apply border-r border-zinc-200; }
+  #mysql-login aside button:enabled:not([aria-pressed=true]):hover { @apply bg-zinc-100; }
   #mysql-login .connection-area { display:grid; grid-template-rows:auto minmax(0,1fr); min-height:0; }
   #mysql-login header { text-align:center; padding:7px; border-bottom:1px solid #ccc; }
   #mysql-login .connection-scroll { display:flex; overflow:auto; padding:22px 10px; }
@@ -4758,9 +4780,9 @@
   #mysql-login .connection-tabs button:first-child { border-radius:6px 0 0 6px; }
   #mysql-login .connection-tabs button:last-child { border-radius:0 6px 6px 0; }
   #mysql-login button[data-action=login], #mysql-login :is(nav,.connection-tabs) button[aria-pressed=true] {
-    background:#087df5; color:white; border-color:#0576e6;
+    @apply border-zinc-950 bg-zinc-950 text-white;
   }
-  #mysql-login fieldset { background:#f1f1f1; border:1px solid #c7c7c7; border-radius:6px; padding:24px 36px 14px 16px; }
+  #mysql-login fieldset { @apply rounded-lg border border-zinc-200 bg-white shadow-sm; padding:24px 36px 14px 16px; }
   #mysql-login fieldset > div { display:flex; gap:6px; align-items:center; min-height:34px; }
   #mysql-login fieldset > div label { width:106px; text-align:right; }
   #mysql-login fieldset hr { margin:6px 0; border-color:#ccc; }
@@ -4787,8 +4809,7 @@
   #mysql-login[data-remote] + #sql-page {
     grid-template-rows:minmax(0,1fr);
     border-radius:0;
-    border-color:#c6c6c6;
-    background:#ececec;
+    @apply border-zinc-200 bg-zinc-50;
     box-shadow:none;
   }
   #mysql-login[data-remote] nav button[aria-pressed=true] svg { color:inherit; }
@@ -4808,6 +4829,16 @@
   #sql-objects nav button[aria-pressed=true] { background:#1475dd; color:white; }
   #sql-objects section:not(:empty) { border-top:1px solid #ccc; overflow:auto; max-height:28%; padding:4px; white-space:nowrap; }
   #sql-objects section div { padding:1px 7px; }
+  #sql-objects > div button {
+    display:grid; place-items:center; width:26px; height:24px; border-radius:4px;
+    color:#52525b; padding:0;
+  }
+  #sql-objects > div button:hover { background:#dfe3e8; }
+  #sql-objects > div button:active { background:#cdd4de; }
+  #sql-objects > div button[aria-busy=true] { background:#dbeafe; color:#1d4ed8; cursor:progress; }
+  @media (prefers-reduced-motion:no-preference) {
+    #sql-objects button[aria-busy=true] svg { animation:runtime-spin .8s linear infinite; }
+  }
   #sql-objects svg,#sql-paging svg { width:15px; height:15px; }
   #sql-sidebar { grid-column:4; grid-row:1; }
   #sql-sidebar-resizer { grid-column:3; grid-row:1; }

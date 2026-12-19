@@ -129,6 +129,41 @@ app.whenReady().then(async()=>{
  await click('.sql-query-tab-select');
  assert.ok(await run('document.querySelector("#sql-editor").textContent.includes("CURRENT_DATE")'));
  console.log('MySQL tab order, SQL and selection restored');
+ } else {
+   ipcMain.removeHandler('mysql:run');
+   let refreshes = 0;
+   ipcMain.handle('mysql:run', async (_,action) => {
+     if (action === 'tables') { refreshes++; await wait(300); }
+     if (action === 'saved:list') return {records:[]};
+     if (action === 'login' || action === 'tables') return {
+       database:'example',columns:['name','kind'],more:false,
+       rows:action === 'login' ? [['t_authing_resource','BASE TABLE']] : [['v_summary','VIEW']],
+     };
+   });
+   await click('[data-action=login]');
+   await until('document.querySelector("#sql-workspace").offsetWidth>0');
+   const complete=async (prefix,expected)=>{
+     await run(`import('@codemirror/view').then(({EditorView})=>{
+       const editor=EditorView.findFromDOM(document.querySelector('#sql-editor .cm-content'));
+       const insert='select * from '+${JSON.stringify(prefix)};
+       editor.focus();
+       editor.dispatch({changes:{from:0,to:editor.state.doc.length,insert},selection:{anchor:insert.length},userEvent:'input.type'});
+     })`);
+     await until(`Array.from(document.querySelectorAll('.cm-completionLabel')).some(el=>el.textContent===${JSON.stringify(expected)})`);
+   };
+   await complete('t_authing_res','t_authing_resource');
+   assert.ok(await run(`(()=>{
+     document.querySelector('#sql-objects input').value='sum';
+     const button=document.querySelector('#sql-objects button');
+     button.click();
+     button.click();
+     return button.disabled && button.getAttribute('aria-busy')==='true';
+   })()`));
+   await until('!!document.querySelector("#sql-objects [data-kind=view]")');
+   assert.equal(refreshes,1);
+   assert.ok(await run("!document.querySelector('#sql-objects button').disabled && document.querySelector('#sql-objects input').value==='sum'"));
+   await complete('v_sum','v_summary');
+   console.log('Direct MySQL table and view completion passed');
  }
  app.exit(0);
 }).catch(e=>{console.error(e.message.slice(0,150));app.exit(1)});
