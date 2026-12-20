@@ -2984,7 +2984,7 @@ app.whenReady()
     notesServerSettings = new NotesServerSettings(path.join(app.getPath('userData'), 'notes-server.json'), credentialProtector, privateKeyVault);
     await notesServerSettings.load();
     const notesBundle = path.join(app.getAppPath(), 'dist').replace(/app\.asar([\\/])/, 'app.asar.unpacked$1');
-    const notesDeployment = new NotesServerDeployment(notesServerSettings, notesBundle, app.getVersion(), !app.isPackaged);
+    const notesDeployment = new NotesServerDeployment(notesServerSettings, notesBundle, app.getVersion(), !app.isPackaged, initializedRuntimeLogWriter);
     let vaultRefreshPending = false;
     const refreshStartupVault = (): void => {
       if (vaultRefreshPending || privateKeyVault.remoteReady) return;
@@ -3017,7 +3017,7 @@ app.whenReady()
     });
 
     // Check Notes Server compatibility before use.
-    if (notesServerSettings.setupComplete) void remoteNotes.ensureUpgraded();
+    if (notesServerSettings.setupComplete) void remoteNotes.ensureUpgraded('startup');
 
     const sqlCredentialsStore = new SqlCredentialsStore({
       filePath: path.join(app.getPath('userData'), 'sql-login.json'),

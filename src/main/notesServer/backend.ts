@@ -129,13 +129,13 @@ export class RemoteNotesBackend {
   }
 
   /** Startup gate: verify server compatibility before Notes unlocks. */
-  async ensureUpgraded(): Promise<void> {
+  async ensureUpgraded(source: 'startup' | 'settings' = 'settings'): Promise<void> {
     // Bypasses the upgrade gate so a successful deploy can unlock the queue.
     const work = this.queue.then(async () => {
       await this.initialize();
       if (!this.deployment.settings.setupComplete) return;
       try {
-        await this.deployment.health(0, true);
+        await this.deployment.health(0, true, source);
         this.upgradeBlocked = false;
       } catch (error) {
         this.blockForUpgrade(error);

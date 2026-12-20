@@ -145,6 +145,43 @@ test('Vault refuses writes if a same-version upgrade still lacks the required fo
   assert.equal(upgrades, 1);
 });
 
+test('startup diagnostics identify the busy Vault deployment without recording private data', async t => {
+  const events = [];
+  const writer = { async record(scope, event, context, level) { events.push({ scope, event, ...context, level }); } };
+  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.91', false, writer);
+  let rejectOpen;
+  t.mock.method(NotesServerConnection, 'open', () => new Promise((_, reject) => { rejectOpen = reject; }));
+  const deploying = deployment.deploy('vault');
+  await assert.rejects(deployment.health(0, true, 'startup'), /already running/);
+  rejectOpen(new Error('authentication failed: sensitive-value'));
+  await assert.rejects(deploying, /authentication/);
+  const blocked = events.find(e => e.event === 'blocked');
+  assert.equal(blocked.source, 'startup');
+  assert.equal(blocked.activeSource, 'vault');
+  assert.equal(blocked.activeOperation, 'deploy');
+  const failure = events.find(e => e.id === blocked.activeId && e.event === 'failed');
+  assert.equal(failure.reason, 'authentication');
+  assert.equal(failure.level, 'error');
+  assert.ok(failure.durationMs >= 0);
+  assert.doesNotMatch(JSON.stringify(events), /sensitive-value/);
+});
+
+test('health logs only numeric versions and tolerates log write failures', async () => {
+  const events = [];
+  const writer = { async record(scope, event, context, level) {
+    events.push({ scope, event, ...context, level });
+    throw Error('disk full');
+  } };
+  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.91', false, writer);
+  for (const version of ['0.3.91', 'private-value']) {
+    deployment.api = async () => ({ protocol: 1, instanceId: 'instance', revision: 1, notesSchema: 2, version });
+    await deployment.health(0, true, 'startup');
+  }
+  assert.deepEqual(events.filter(e => e.event === 'version').map(e => e.remoteVersion), ['0.3.91', 'unknown']);
+  assert.ok(events.every(e => e.scope === 'notes-server' && e.level === 'info'));
+  assert.doesNotMatch(JSON.stringify(events), /private-value/);
+});
+
 test('UI-only updates reuse both legacy and explicitly compatible servers', async () => {
   for (const remote of [{ version: '0.3.104' }, { version: '0.3.108' }, { version: '0.3.103', notesSchema: 2 }]) {
     const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.109', false);

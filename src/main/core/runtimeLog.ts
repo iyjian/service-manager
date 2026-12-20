@@ -27,7 +27,7 @@ export interface RuntimeLogWriterOptions {
 
 interface RuntimeLogEntry {
   timestamp: string;
-  level: 'error';
+  level: 'error' | 'info';
   scope: string;
   message: string;
   context?: Record<string, string | number | boolean | null>;
@@ -106,10 +106,11 @@ export function createRuntimeLogEntry(
   error: unknown,
   context?: Record<string, unknown>,
   now: RuntimeLogNow = () => new Date(),
+  level: RuntimeLogEntry['level'] = 'error',
 ): string {
   const entry: RuntimeLogEntry = {
     timestamp: (now instanceof Date ? now : now()).toISOString(),
-    level: 'error',
+    level,
     scope: sanitizeRuntimeDiagnosticString(scope),
     message: sanitizeError(error),
   };
@@ -130,8 +131,8 @@ export class RuntimeLogWriter {
     this.now = options.now ?? (() => new Date());
   }
 
-  record(scope: string, error: unknown, context?: Record<string, unknown>): Promise<void> {
-    const entry = createRuntimeLogEntry(scope, error, context, this.now);
+  record(scope: string, error: unknown, context?: Record<string, unknown>, level: RuntimeLogEntry['level'] = 'error'): Promise<void> {
+    const entry = createRuntimeLogEntry(scope, error, context, this.now, level);
     const write = this.writeQueue.then(() => this.append(`${entry}\n`));
     this.writeQueue = write.catch(() => undefined);
     return write;

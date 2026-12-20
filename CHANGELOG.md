@@ -2,6 +2,11 @@
 
 All notable changes to Service Manager are documented in this file. The newest releases are listed first.
 
+## [0.3.112] - 2026-12-20
+
+### Added
+- Local logs now show Notes Server connection and upgrade progress and identify which operation blocked a request.
+
 ## [0.3.110] - 2026-12-20
 
 ### Fixed

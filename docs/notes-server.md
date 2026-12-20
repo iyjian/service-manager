@@ -58,6 +58,8 @@ Deleting a share removes its public and private objects. Changing a share back t
 
 Failed S3 requests write bounded, credential-free diagnostic entries to device-local `<userData>/logs/runtime.jsonl`. Logging is best effort, and neither log file is uploaded.
 
+Filter the same file by `scope: notes-server` for connection, health, version and deployment events. Match start and end timestamps using the operation ID within one app run. A blocked request includes the active operation, source and ID. Failures use categories instead of raw error text. Request paths, credentials and note contents are excluded.
+
 ## Development and verification
 
 Use Node.js 24 LTS for development. `pnpm build` compiles the independent CommonJS server and prepares verified Linux runtimes, cached under `node_modules/.cache/notes-runtime`. The first build needs access to nodejs.org; subsequent builds reuse verified cache entries. No additional npm dependencies are required.
