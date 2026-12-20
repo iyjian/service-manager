@@ -22,7 +22,7 @@ async function fixture(t) {
 }
 test('API requires authentication and exposes a stable identity', async t => {
   const f = await fixture(t); assert.equal((await f.call('/v1/health', undefined, 'bad')).status, 401);
-  const health = await f.call('/v1/health'); assert.equal(health.data.protocol, 1); assert.equal(health.data.vaultSchema, 3); assert.equal(health.data.revision, 0);
+  const health = await f.call('/v1/health'); assert.equal(health.data.protocol, 1); assert.equal(health.data.notesSchema, 2); assert.equal(health.data.vaultSchema, 3); assert.equal(health.data.revision, 0);
   assert.equal((await f.call('/v1/workspace')).data.instanceId, health.data.instanceId);
   const { DatabaseSync } = require('node:sqlite'); const db = new DatabaseSync(path.join(f.directory, 'notes.sqlite3'), { readOnly: true });
   try {

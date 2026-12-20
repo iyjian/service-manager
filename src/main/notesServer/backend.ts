@@ -128,7 +128,7 @@ export class RemoteNotesBackend {
     };
   }
 
-  /** Startup gate: a configured server must run the bundled version before Notes unlocks. */
+  /** Startup gate: verify server compatibility before Notes unlocks. */
   async ensureUpgraded(): Promise<void> {
     // Bypasses the upgrade gate so a successful deploy can unlock the queue.
     const work = this.queue.then(async () => {

@@ -546,7 +546,7 @@ export async function startNotesServer(options: { directory: string; token: stri
       const url = new URL(req.url ?? '/', 'http://localhost');
       const method = req.method;
       if (method === 'GET' && url.pathname === '/v1/health') {
-        return send(res, { version: options.version, protocol: 1, vaultSchema: 3, instanceId: state.instanceId, revision: state.revision });
+        return send(res, { version: options.version, protocol: 1, notesSchema: 2, vaultSchema: 3, instanceId: state.instanceId, revision: state.revision });
       }
       if (method === 'GET' && url.pathname === '/v1/vault') return send(res, { instanceId: state.instanceId, ...vault.read() });
       if (method === 'POST' && ['/v1/vault/import', '/v1/vault/write'].includes(url.pathname)) {

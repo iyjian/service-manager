@@ -3016,7 +3016,7 @@ app.whenReady()
       },
     });
 
-    // A configured Notes Server must run the bundled version; upgrade before use.
+    // Check Notes Server compatibility before use.
     if (notesServerSettings.setupComplete) void remoteNotes.ensureUpgraded();
 
     const sqlCredentialsStore = new SqlCredentialsStore({

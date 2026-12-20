@@ -2,6 +2,11 @@
 
 All notable changes to Service Manager are documented in this file. The newest releases are listed first.
 
+## [0.3.110] - 2026-12-20
+
+### Fixed
+- Desktop updates now reuse compatible Notes Servers. Startup and Vault checks wait for each other to avoid conflicting upgrades.
+
 ## [0.3.109] - 2026-12-20
 
 ### Added

@@ -18,7 +18,7 @@ Production uses `~/.local/share/service-manager-notes` and `service-manager-note
 
 **Start**, **Stop**, **Restart**, **Logs**, and **Cancel operation** manage the service. Closing the desktop does not stop it. Updates install a new version directory, take a consistent SQLite backup, switch the active symlink, and check health. Failed schema-compatible upgrades restore the previous program, unit, and config while retaining the current database. Interrupted upgrades record a private recovery journal; the next deployment recovers it before proceeding.
 
-After a desktop update, the first connection automatically upgrades an older stable server using the bundled release. The saved database identity must match, and the new server must preserve its identity and revision. A newer server is never downgraded. Automatic upgrades are attempted at most once per desktop launch.
+Desktop updates reuse compatible servers. Protocol 1 requires Notes schema 2 or later for semantic writes. For legacy health responses without notesSchema, release 0.3.104 is the first compatible stable version. Vault also requires vaultSchema 3. Startup and Vault checks run sequentially and only deploy for missing capabilities. The saved database identity must match, and the new server must preserve its identity and revision. A newer server is never downgraded. Automatic upgrades are attempted at most once per desktop launch.
 
 ## Reads and writes
 

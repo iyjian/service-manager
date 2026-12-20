@@ -4,7 +4,7 @@ import path from 'node:path';
 import { NotesServerConnection, quote } from './connection';
 import { NotesServerSettings } from './settings';
 
-export interface ServerHealth { protocol: number; version: string; instanceId: string; revision: number; vaultSchema?: number; }
+export interface ServerHealth { protocol: number; version: string; instanceId: string; revision: number; notesSchema?: number; vaultSchema?: number; }
 function olderVersion(remote: string, local: string): boolean {
   if (!/^\d+\.\d+\.\d+$/.test(remote) || !/^\d+\.\d+\.\d+$/.test(local)) return false;
   const left = remote.split('.').map(Number), right = local.split('.').map(Number);
@@ -20,11 +20,13 @@ export class NotesServerDeployment {
   private apiIdleTimer?: ReturnType<typeof setTimeout>;
   private apiIdentity?: string;
   private upgradeAttempted = false;
+  private cancellation = 0;
+  private healthQueue: Promise<void> = Promise.resolve();
   constructor(readonly settings: NotesServerSettings, private readonly bundle: string, private readonly version: string, development: boolean) {
     this.directoryName = development ? 'service-manager-dev-notes' : 'service-manager-notes';
     this.unit = `${this.directoryName}.service`;
   }
-  cancel(): void { this.controller?.abort(); this.closeApi(); }
+  cancel(): void { this.cancellation++; this.controller?.abort(); this.closeApi(); }
   private closeApi(): void {
     clearTimeout(this.apiIdleTimer); this.apiIdleTimer = undefined;
     this.apiController?.abort(); this.apiController = undefined; this.apiConnection = undefined;
@@ -88,25 +90,43 @@ export class NotesServerDeployment {
     }
   }
   async health(requiredVaultSchema = 0, forceUpgrade = false): Promise<ServerHealth> {
+    // Vault and Notes share the SSH session. Recheck after any in-flight upgrade.
+    const identity = this.settings.identity;
+    const generation = this.cancellation;
+    const result = this.healthQueue.then(() => {
+      if (generation !== this.cancellation || identity !== this.settings.identity) throw new Error('Operation cancelled.');
+      return this.checkHealth(requiredVaultSchema, forceUpgrade);
+    });
+    this.healthQueue = result.then(() => undefined, () => undefined);
+    return result;
+  }
+  private async checkHealth(requiredVaultSchema: number, forceUpgrade: boolean): Promise<ServerHealth> {
     let health = await this.api<ServerHealth>('/v1/health');
-    if (health.protocol !== 1 || typeof health.instanceId !== 'string' || !Number.isSafeInteger(health.revision)) throw new Error('Unsupported Notes Server protocol.');
+    if (typeof health.version !== 'string' || [health.notesSchema, health.vaultSchema].some(
+      schema => schema !== undefined && (!Number.isSafeInteger(schema) || schema < 0)
+    ) || health.protocol !== 1 || typeof health.instanceId !== 'string' || !Number.isSafeInteger(health.revision)) throw new Error('Unsupported Notes Server protocol.');
     const owned = this.settings.setupComplete && this.settings.instanceId === health.instanceId;
-    const outdated = (): boolean => olderVersion(health.version, this.version)
-      || (health.version === this.version && (health.vaultSchema ?? 0) < requiredVaultSchema);
-    if (owned && outdated() && (forceUpgrade || !this.upgradeAttempted)) {
+    // Legacy health responses predate notesSchema. 0.3.104 introduced semantic writes.
+    const needsNotes = (): boolean => health.notesSchema === undefined
+      ? olderVersion(health.version, '0.3.104')
+      : health.notesSchema < 2;
+    const outdated = (): boolean => needsNotes() || (health.vaultSchema ?? 0) < requiredVaultSchema;
+    const canDeploy = olderVersion(health.version, this.version)
+      || (health.version === this.version && /^\d+\.\d+\.\d+$/.test(this.version));
+    if (owned && canDeploy && outdated() && (forceUpgrade || !this.upgradeAttempted)) {
       this.upgradeAttempted = true;
       await this.deploy();
       const updated = await this.api<ServerHealth>('/v1/health');
-      if (updated.protocol !== 1 || updated.instanceId !== health.instanceId
+      if (updated.protocol !== 1 || (updated.vaultSchema !== undefined && !Number.isSafeInteger(updated.vaultSchema))
+        || !Number.isSafeInteger(updated.notesSchema) || updated.notesSchema! < 2
+        || updated.instanceId !== health.instanceId
         || !Number.isSafeInteger(updated.revision) || updated.revision < health.revision || updated.version !== this.version) {
         throw new Error('Notes Server upgrade verification failed.');
       }
       health = updated;
     }
-    // Older servers are never accepted: the current client requires the bundled
-    // schema and semantic writes. Fail closed so callers lock instead of degrading.
     if (owned && outdated()) {
-      const message = olderVersion(health.version, this.version)
+      const message = needsNotes()
         ? 'Notes Server upgrade required. Deploy the current version in Settings → Notes.'
         : 'The remote Vault format is outdated. Deploy the current Notes Server in Settings, then retry.';
       throw Object.assign(new Error(message), { upgradeRequired: true });

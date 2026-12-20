@@ -44,21 +44,21 @@ test('cancelling an in-flight connection never silently opens a replacement', as
 });
 
 test('a newer desktop automatically upgrades only its matching older server and verifies identity', async t => {
-  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.91', false);
+  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.105', false);
   let health = { version: '0.3.90', protocol: 1, instanceId: 'instance', revision: 12 };
   let upgrades = 0;
   t.mock.method(deployment, 'api', async () => health);
-  t.mock.method(deployment, 'deploy', async () => { upgrades++; health = { ...health, version: '0.3.91' }; });
-  assert.equal((await deployment.health()).version, '0.3.91');
+  t.mock.method(deployment, 'deploy', async () => { upgrades++; health = { ...health, notesSchema: 2, version: '0.3.105' }; });
+  assert.equal((await deployment.health()).version, '0.3.105');
   await deployment.health(); assert.equal(upgrades, 1);
 });
 
 test('automatic upgrades never downgrade or replace an unknown database', async t => {
   for (const remote of [
-    { version: '0.3.92', instanceId: 'instance' }, { version: '0.3.91', instanceId: 'instance' },
+    { version: '0.3.106', instanceId: 'instance' }, { version: '0.3.105', instanceId: 'instance' },
     { version: '0.3.90', instanceId: 'different' }, { version: 'development', instanceId: 'instance' },
   ]) {
-    const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.91', false);
+    const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.105', false);
     t.mock.method(deployment, 'api', async () => ({ protocol: 1, revision: 1, ...remote }));
     t.mock.method(deployment, 'deploy', async () => { assert.fail('Unexpected deployment'); });
     await deployment.health();
@@ -67,7 +67,7 @@ test('automatic upgrades never downgrade or replace an unknown database', async 
 
 test('automatic upgrades require completed setup and a persisted server identity', async t => {
   for (const overrides of [{ setupComplete: false }, { instanceId: undefined }]) {
-    const deployment = new NotesServerDeployment(settings(overrides), '/unused', '0.3.91', false);
+    const deployment = new NotesServerDeployment(settings(overrides), '/unused', '0.3.105', false);
     t.mock.method(deployment, 'api', async () => ({ version: '0.3.90', protocol: 1, instanceId: 'instance', revision: 12 }));
     t.mock.method(deployment, 'deploy', async () => { assert.fail('Unexpected deployment before setup is complete'); });
     assert.equal((await deployment.health()).version, '0.3.90');
@@ -75,17 +75,17 @@ test('automatic upgrades require completed setup and a persisted server identity
 });
 
 test('automatic upgrade verification rejects a changed database identity', async t => {
-  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.91', false);
+  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.105', false);
   let upgraded = false;
   t.mock.method(deployment, 'api', async () => upgraded
-    ? { version: '0.3.91', protocol: 1, instanceId: 'different', revision: 12 }
+    ? { version: '0.3.105', protocol: 1, notesSchema: 2, instanceId: 'different', revision: 12 }
     : { version: '0.3.90', protocol: 1, instanceId: 'instance', revision: 12 });
   t.mock.method(deployment, 'deploy', async () => { upgraded = true; });
   await assert.rejects(deployment.health(), /upgrade verification failed/);
 });
 
 test('failed automatic upgrades fail closed and only retry when forced', async t => {
-  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.91', false);
+  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.105', false);
   t.mock.method(deployment, 'api', async () => ({ version: '0.3.90', protocol: 1, instanceId: 'instance', revision: 12 }));
   let upgrades = 0;
   t.mock.method(deployment, 'deploy', async () => { upgrades++; throw new Error('backup failed'); });
@@ -97,7 +97,7 @@ test('failed automatic upgrades fail closed and only retry when forced', async t
 });
 
 test('schema-compatible rollback restores the program without overwriting newer note commits', async () => {
-  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.91', false);
+  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.105', false);
   const base = '/home/test/.local/share/service-manager-notes';
   const commands = [];
   const connection = {
@@ -112,11 +112,11 @@ test('schema-compatible rollback restores the program without overwriting newer 
 });
 
 test('Vault upgrades an older format even when the server release version matches', async t => {
-  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.95', true);
-  let health = { version: '0.3.95', protocol: 1, instanceId: 'instance', revision: 12 };
+  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.105', true);
+  let health = { version: '0.3.105', protocol: 1, notesSchema: 2, instanceId: 'instance', revision: 12 };
   let upgrades = 0;
   t.mock.method(deployment, 'api', async () => health);
-  t.mock.method(deployment, 'deploy', async () => { upgrades++; health = { ...health, vaultSchema: 2 }; });
+  t.mock.method(deployment, 'deploy', async () => { upgrades++; health = { ...health, notesSchema: 2, vaultSchema: 2 }; });
   assert.equal((await deployment.health(2)).vaultSchema, 2);
   await deployment.health(2);
   assert.equal(upgrades, 1);
@@ -124,11 +124,11 @@ test('Vault upgrades an older format even when the server release version matche
 
 test('Vault capability checks fail closed without downgrading or replacing another database', async t => {
   for (const remote of [
-    { version: '0.3.96', instanceId: 'instance' },
-    { version: '0.3.95', instanceId: 'other' },
+    { version: '0.3.106', instanceId: 'instance' },
+    { version: '0.3.105', instanceId: 'other' },
     { version: 'development', instanceId: 'instance' },
   ]) {
-    const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.95', true);
+    const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.105', true);
     t.mock.method(deployment, 'api', async () => ({ protocol: 1, revision: 1, ...remote }));
     t.mock.method(deployment, 'deploy', async () => assert.fail('Unexpected deployment'));
     await assert.rejects(deployment.health(2), /remote Vault format is outdated/);
@@ -136,11 +136,44 @@ test('Vault capability checks fail closed without downgrading or replacing anoth
 });
 
 test('Vault refuses writes if a same-version upgrade still lacks the required format', async t => {
-  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.95', true);
+  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.105', true);
   let upgrades = 0;
-  t.mock.method(deployment, 'api', async () => ({ version: '0.3.95', protocol: 1, instanceId: 'instance', revision: 12 }));
+  t.mock.method(deployment, 'api', async () => ({ version: '0.3.105', protocol: 1, notesSchema: 2, instanceId: 'instance', revision: 12 }));
   t.mock.method(deployment, 'deploy', async () => { upgrades++; });
   await assert.rejects(deployment.health(2), /remote Vault format is outdated/);
   await assert.rejects(deployment.health(2), /remote Vault format is outdated/);
   assert.equal(upgrades, 1);
+});
+
+test('UI-only updates reuse both legacy and explicitly compatible servers', async () => {
+  for (const remote of [{ version: '0.3.104' }, { version: '0.3.108' }, { version: '0.3.103', notesSchema: 2 }]) {
+    const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.109', false);
+    deployment.api = async () => ({ ...remote, protocol: 1, revision: 1, instanceId: 'instance', vaultSchema: 3 });
+    deployment.deploy = async () => assert.fail('Unexpected deployment');
+    await deployment.health(0, true, 'startup');
+    await deployment.health(3);
+  }
+});
+
+test('startup waits for a Vault upgrade and verifies the new capabilities without deploying twice', async () => {
+  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.109', false);
+  let health = { protocol: 1, revision: 1, instanceId: 'instance', version: '0.3.108', vaultSchema: 2 };
+  let upgrades = 0;
+  deployment.api = async () => health;
+  deployment.deploy = async () => {
+    upgrades++;
+    await new Promise(resolve => setImmediate(resolve));
+    health = { ...health, version: '0.3.109', notesSchema: 2, vaultSchema: 3 };
+  };
+  const results = await Promise.all([deployment.health(3), deployment.health(0, true, 'startup')]);
+  assert.deepEqual(results.map(result => result.version), ['0.3.109', '0.3.109']);
+  assert.equal(upgrades, 1);
+});
+
+test('cancellation prevents queued health checks from reopening SSH', async () => {
+  const deployment = new NotesServerDeployment(settings(), '/unused', '0.3.109', false);
+  deployment.api = async () => assert.fail('Unexpected connection');
+  const check = deployment.health();
+  deployment.cancel();
+  await assert.rejects(check, /cancelled/);
 });
