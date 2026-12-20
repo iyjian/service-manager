@@ -122,7 +122,7 @@ function namespaceKey(name: string): string {
   return name.replace(/\\/g, '\\\\').replace(/\./g, '\\.');
 }
 
-export function buildSqlCompletionNamespace(schema: SqlDatabaseSchema): SQLNamespace {
+export function buildSqlCompletionNamespace(schema: Pick<SqlDatabaseSchema, 'tables'>): SQLNamespace {
   const namespace: Record<string, SQLNamespace> = Object.create(null);
   for (const table of schema.tables) {
     const apply = completionApplyText(table.name);
@@ -130,7 +130,7 @@ export function buildSqlCompletionNamespace(schema: SqlDatabaseSchema): SQLNames
       self: {
         label: table.name,
         type: 'type',
-        detail: 'Table',
+        detail: table.view ? 'View' : 'Table',
         ...(apply ? { apply } : {}),
         boost: 20,
       },

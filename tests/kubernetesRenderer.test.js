@@ -2,6 +2,8 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { readFile } = require('node:fs/promises');
 const path = require('node:path');
+const { pathToFileURL } = require('node:url');
+const importRenderer = (...parts) => import(pathToFileURL(path.join(...parts)).href);
 const vm = require('node:vm');
 
 const distRenderer = path.join(__dirname, '..', 'dist', 'renderer');
@@ -101,7 +103,7 @@ test('Kubernetes page provides a read-only resource browser shell', async () => 
 });
 
 test('Kubernetes Namespace multi-selection is sorted and falls back to All Namespaces', async () => {
-  const { updateNamespaceSelection } = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  const { updateNamespaceSelection } = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
 
   assert.deepEqual(updateNamespaceSelection(['monitoring'], 'apps', true), {
     mode: 'selected',
@@ -118,7 +120,7 @@ test('Kubernetes Namespace multi-selection is sorted and falls back to All Names
 });
 
 test('Kubernetes selector menus close only for an outside pointer target', async () => {
-  const { shouldCloseKubernetesSelectorMenu } = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  const { shouldCloseKubernetesSelectorMenu } = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
   const inside = {};
   const outside = {};
   const control = { contains: (target) => target === inside };
@@ -129,7 +131,7 @@ test('Kubernetes selector menus close only for an outside pointer target', async
 });
 
 test('Kubernetes Namespace filtering is compact, case-insensitive, and preserves sorted unique values', async () => {
-  const { filterKubernetesNamespaces } = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  const { filterKubernetesNamespaces } = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
 
   assert.deepEqual(filterKubernetesNamespaces(
     ['monitoring', 'ai-dev', 'kube-system', 'ai-dev'],
@@ -152,7 +154,7 @@ test('Kubernetes Custom Resource selector filters GVK locally and list columns f
     hasCurrentKubernetesCustomResourceDefinitions,
     isPermissionError,
     rebindKubernetesCustomResourceDefinition,
-  } = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  } = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
   const application = {
     group: 'argoproj.io', version: 'v1alpha1', kind: 'Application', plural: 'applications', scope: 'namespaced',
     printerColumns: [
@@ -212,7 +214,7 @@ test('Kubernetes Custom Resource selector filters GVK locally and list columns f
 });
 
 test('Kubernetes Context activation waits for the matching delayed connection exactly until it is usable', async () => {
-  const { decideKubernetesContextActivation } = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  const { decideKubernetesContextActivation } = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
   const intent = { id: 7, context: 'tunneled', pageGeneration: 3 };
   const decision = (selectedContext, connection, visible = true, pageGeneration = 3) => (
     decideKubernetesContextActivation(intent, { selectedContext, connection }, visible, pageGeneration)
@@ -245,6 +247,13 @@ test('Kubernetes renderer never sends a resource LIST while a Context is reconne
   const selectContext = page.slice(selectContextStart, reloadStart);
   const settle = page.slice(settleStart, connectionStateStart);
   const activate = page.slice(activateStart, renderListStart);
+  assert.match(page, /connectionBadge\.classList\.toggle\('hidden', state\?\.connection === 'connecting'\)/);
+  assert.match(page, /emptyState\.classList\.toggle\('kubernetes-connecting-message', busy\)/);
+  assert.match(page, /emptyState\.classList\.add\('kubernetes-connection-message'\)/);
+  assert.match(page, /emptyState\.classList\.remove\('kubernetes-connecting-message', 'kubernetes-connection-message'\)/);
+  assert.match(selectContext, /this\.onStateChanged\(\{[\s\S]*selectedContext: context,[\s\S]*connection: 'connecting'[\s\S]*await window\.kubernetesApi\.selectContext/);
+  assert.match(page.slice(connectionStateStart, page.indexOf('    onListChanged(snapshot)', connectionStateStart)),
+    /connection === 'reconnecting'\s*\? state\.error \?\? 'Kubernetes API unavailable/);
 
   assert.match(currentQuery, /this\.state\?\.connection !== 'connected'[\s\S]*?return undefined/);
   assert.doesNotMatch(selectContext, /activateCurrentList/);
@@ -298,7 +307,7 @@ test('Kubernetes renderer rediscovers Custom Resource metadata after direct or d
 });
 
 test('Kubernetes virtual table calculates a bounded render window for ten thousand items', async () => {
-  const { calculateVirtualWindow } = await import(path.join(distRenderer, 'components', 'kubernetesVirtualTable.js'));
+  const { calculateVirtualWindow } = await importRenderer(distRenderer, 'components', 'kubernetesVirtualTable.js');
   const window = calculateVirtualWindow({
     itemCount: 10_000,
     rowHeight: 36,
@@ -316,7 +325,7 @@ test('Kubernetes virtual table calculates a bounded render window for ten thousa
 test('Kubernetes renderer keeps dynamic resource names text-safe and debounces loaded-only filtering', async () => {
   const page = await readFile(path.join(distRenderer, 'pages', 'kubernetesPage.js'), 'utf8');
   const table = await readFile(path.join(distRenderer, 'components', 'kubernetesVirtualTable.js'), 'utf8');
-  const renderer = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  const renderer = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
 
   assert.match(page, /SEARCH_DEBOUNCE_MS = 200/);
   assert.match(page, /nameFilter:/);
@@ -346,7 +355,7 @@ test('Kubernetes renderer keeps dynamic resource names text-safe and debounces l
 
 test('Kubernetes table sorting is controlled by accessible header icons', async () => {
   const html = await readFile(path.join(distRenderer, 'index.html'), 'utf8');
-  const page = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  const page = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
   const pageSource = await readFile(path.join(distRenderer, 'pages', 'kubernetesPage.js'), 'utf8');
   const styles = await readFile(path.join(__dirname, '..', 'src', 'renderer', 'tailwind.css'), 'utf8');
 
@@ -391,7 +400,7 @@ test('Kubernetes table sorting is controlled by accessible header icons', async 
 });
 
 test('Kubernetes Pod list emphasizes stable Deployment names and fades only generated suffixes', async () => {
-  const page = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  const page = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
   const pageSource = await readFile(path.join(__dirname, '..', 'src', 'renderer', 'pages', 'kubernetesPage.ts'), 'utf8');
   const styles = await readFile(path.join(__dirname, '..', 'src', 'renderer', 'tailwind.css'), 'utf8');
   const fullPodName = 'ai-aigc-lms-ui-6d7f4fbcc-p6rj';
@@ -445,7 +454,7 @@ test('Kubernetes query transitions synchronously clear stale virtual rows and fe
     ['selectCategory', 'selectResource'],
     ['selectResource', 'currentScope'],
     ['selectCustomResourceDefinition', 'currentQuery'],
-    ['selectContext', 'reloadKubeconfig'],
+    ['onStateChanged', 'armContextActivation'],
     ['setNamespaceScope', 'debounceSearch'],
   ]) {
     assert.match(method(name, after), /this\.clearResourceTable\(\);/, `${name} must clear stale rows`);
@@ -465,7 +474,7 @@ test('Kubernetes query transitions synchronously clear stale virtual rows and fe
 test('Custom Resources opens a searchable custom selector without a redundant resource tab', async () => {
   const html = await readFile(path.join(distRenderer, 'index.html'), 'utf8');
   const source = await readFile(path.join(distRenderer, 'pages', 'kubernetesPage.js'), 'utf8');
-  const page = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  const page = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
   const optionsStart = source.indexOf('    renderCustomResourceOptions() {');
   const optionsEnd = source.indexOf('    selectCategory(category) {', optionsStart);
   const options = source.slice(optionsStart, optionsEnd);
@@ -513,7 +522,7 @@ test('Kubernetes virtual table renders a bounded main-process window for ten tho
     cancelAnimationFrame() {},
   };
   try {
-    const { createKubernetesVirtualTable } = await import(path.join(distRenderer, 'components', 'kubernetesVirtualTable.js'));
+    const { createKubernetesVirtualTable } = await importRenderer(distRenderer, 'components', 'kubernetesVirtualTable.js');
     let rendered = 0;
     const table = createKubernetesVirtualTable({
       container,
@@ -549,7 +558,7 @@ test('Kubernetes virtual table renders a bounded main-process window for ten tho
 });
 
 test('Kubernetes page gates scroll loading but drains all pages for an active name filter', async () => {
-  const { shouldAutomaticallyLoadMore } = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  const { shouldAutomaticallyLoadMore } = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
   const page = await readFile(path.join(distRenderer, 'pages', 'kubernetesPage.js'), 'utf8');
 
   assert.equal(shouldAutomaticallyLoadMore({ ...{
@@ -610,7 +619,7 @@ test('Kubernetes detail YAML uses the copied browser serializer and text-safe hi
   globalThis.jsyaml = browserContext.jsyaml;
 
   try {
-    const { serializeKubernetesDetailYaml } = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+    const { serializeKubernetesDetailYaml } = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
     const detail = {
       apiVersion: 'v1',
       kind: 'ConfigMap',
@@ -652,7 +661,7 @@ function deferred() {
 }
 
 test('Kubernetes related-resource loading does not render a closed detail after a deferred request resolves', async () => {
-  const { runRelatedResourceRequest } = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  const { runRelatedResourceRequest } = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
   const request = deferred();
   let current = true;
   const updates = [];
@@ -675,7 +684,7 @@ test('Kubernetes related-resource loading does not render a closed detail after 
 });
 
 test('Kubernetes related-resource loading does not render or report an old detail after linked-Pod navigation', async () => {
-  const { runRelatedResourceRequest } = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  const { runRelatedResourceRequest } = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
   const request = deferred();
   let current = true;
   const updates = [];
@@ -698,7 +707,7 @@ test('Kubernetes related-resource loading does not render or report an old detai
 });
 
 test('Kubernetes drawer request identity ignores stale detail completions after replacement or close', async () => {
-  const module = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  const module = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
   const { isCurrentKubernetesDrawerRequest } = module;
   assert.equal(typeof isCurrentKubernetesDrawerRequest, 'function');
   const active = { visible: true, pageGeneration: 8, drawerGeneration: 12, uid: 'service-a' };
@@ -726,7 +735,7 @@ test('Kubernetes related Pod navigation accepts a Pod fetch under a current work
   const {
     isCurrentKubernetesDrawerListRequest,
     runKubernetesDrawerDetailRequest,
-  } = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  } = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
 
   for (const kind of ['deployments', 'statefulsets']) {
     const originListQuery = {
@@ -1237,7 +1246,7 @@ test('Kubernetes terminal drawer disposes final closed or errored sessions and i
   global.document = { createElement: () => new FakeElement() };
 
   try {
-    const { createKubernetesTerminalDrawer, createKubernetesTerminalPane } = await import(path.join(distRenderer, 'components', 'kubernetesTerminal.js'));
+    const { createKubernetesTerminalDrawer, createKubernetesTerminalPane } = await importRenderer(distRenderer, 'components', 'kubernetesTerminal.js');
     const root = new FakeElement();
     const drawer = createKubernetesTerminalDrawer({
       root,
@@ -1442,7 +1451,7 @@ test('Kubernetes Task 5 page delegates terminal runtime callbacks to the workspa
 test('Kubernetes shell has label-free compact controls, no Cluster category, and one eight-column table', async () => {
   const html = await readFile(path.join(distRenderer, 'index.html'), 'utf8');
   const pageSource = await readFile(path.join(distRenderer, 'pages', 'kubernetesPage.js'), 'utf8');
-  const page = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  const page = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
   const controlStart = html.indexOf('class="kubernetes-control-row"');
   const controlEnd = html.indexOf('class="kubernetes-secondary-row"', controlStart);
   const controls = html.slice(controlStart, controlEnd);
@@ -1462,7 +1471,7 @@ test('Kubernetes shell has label-free compact controls, no Cluster category, and
 });
 
 test('Kubernetes drawer request identity fences stale replacement completions', async () => {
-  const { isCurrentKubernetesDrawerRequest } = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  const { isCurrentKubernetesDrawerRequest } = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
   const current = { visible: true, pageGeneration: 2, drawerGeneration: 4, uid: 'pod-a' };
 
   assert.equal(isCurrentKubernetesDrawerRequest(current, current), true);
@@ -1478,7 +1487,7 @@ test('Kubernetes drawer request identity fences stale replacement completions', 
 });
 
 test('Kubernetes drawer Env completion applies only to its current drawer generation and exact target', async () => {
-  const { isCurrentKubernetesEnvironmentRequest } = await import(path.join(distRenderer, 'pages', 'kubernetesPage.js'));
+  const { isCurrentKubernetesEnvironmentRequest } = await importRenderer(distRenderer, 'pages', 'kubernetesPage.js');
   const target = { namespace: 'apps', podName: 'api', container: 'api' };
   const current = { visible: true, drawerGeneration: 7, target };
 

@@ -84,6 +84,7 @@ export const IPC_CHANNELS = {
   llmSettingsSave: 'settings:llm:save',
   llmSettingsReveal: 'settings:llm:reveal-token',
   llmModelsList: 'settings:llm:list-models',
+  sqlSavedUser: 'sql:saved-user',
   sqlAuthState: 'sql:auth-state',
   sqlLogin: 'sql:login',
   sqlLogout: 'sql:logout',

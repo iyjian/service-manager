@@ -21,6 +21,7 @@ interface PersistedUiPreferences {
   notes: {
     fontSize: number;
     editorTheme: 'light' | 'dark';
+    spellcheck?: boolean;
     sidebarWidth: number;
   };
 }
@@ -44,10 +45,12 @@ export function normalizeUiPreferencesDraft(value: unknown): UiPreferencesDraft 
     || !Number.isInteger(value.notesFontSize)
     || value.notesFontSize < MIN_NOTES_FONT_SIZE
     || value.notesFontSize > MAX_NOTES_FONT_SIZE
+    || (value.notesSpellcheck !== undefined && typeof value.notesSpellcheck !== 'boolean')
     || (value.notesEditorTheme !== 'light' && value.notesEditorTheme !== 'dark')) {
     throw new Error('Notes preferences are invalid.');
   }
   return { notesFontSize: value.notesFontSize, notesEditorTheme: value.notesEditorTheme,
+    ...(value.notesSpellcheck === undefined ? {} : { notesSpellcheck: value.notesSpellcheck }),
     ...(value.terminal === undefined ? {} : { terminal: normalizeTerminalPreferences(value.terminal) }) };
 }
 
@@ -70,6 +73,7 @@ function parsePersistedPreferences(value: unknown): UiPreferences {
   const editorPreferences = normalizeUiPreferencesDraft({
     notesFontSize: value.notes.fontSize,
     notesEditorTheme: value.schemaVersion === 1 ? 'light' : value.notes.editorTheme,
+    notesSpellcheck: value.notes.spellcheck === true ? true : undefined,
   });
   return {
     ...editorPreferences,
@@ -88,6 +92,7 @@ function toPersistedPreferences(value: UiPreferences): PersistedUiPreferences {
     notes: {
       fontSize: value.notesFontSize,
       editorTheme: value.notesEditorTheme,
+      ...(value.notesSpellcheck ? { spellcheck: true } : {}),
       sidebarWidth: value.notesSidebarWidth,
     },
   };
@@ -141,6 +146,7 @@ export class UiPreferencesStore {
       if (!this.hasPersistedPreferences
         || next.notesFontSize !== this.preferences.notesFontSize
         || next.notesEditorTheme !== this.preferences.notesEditorTheme
+        || Boolean(next.notesSpellcheck) !== Boolean(this.preferences.notesSpellcheck)
         || JSON.stringify(next.terminal) !== JSON.stringify(this.preferences.terminal)
         || next.notesSidebarWidth !== this.preferences.notesSidebarWidth) {
         await this.persist(next);

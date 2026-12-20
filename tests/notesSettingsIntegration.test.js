@@ -65,7 +65,7 @@ async function readIntegrationFiles() {
 test('compiled Notes page and bridge expose the hierarchical Notes Server workspace flow', async () => {
   const { html, styles, renderer, notesPage, codeMirrorVendor, preload, main } = await readIntegrationFiles();
 
-  assert.match(html, /<main class="app-shell hidden" data-page="notes">/);
+  assert.match(html, /<main class="app-shell hidden" data-page="notes" spellcheck="false">/);
   assert.match(html, /id="notes-search"[^>]*type="search"/);
   assert.match(html, /id="note-name"/);
   assert.match(html, /id="notes-tabs"[^>]*role="tablist"[^>]*aria-label="Open Notes"/);
@@ -538,7 +538,7 @@ test('Bundled comic-mono font retains its local license', async () => {
   const declaredFonts = await Promise.all(declaredFontPaths.map((fontPath) => stat(fontPath)));
 
   assert.ok(comicFont.size > 10_000);
-  assert.equal(declaredFonts.length, 9);
+  assert.equal(declaredFonts.length, 13);
   assert.match(await readFile(path.join(fontRoot, 'LICENSE-JetBrainsMono.txt'), 'utf8'), /SIL OPEN FONT LICENSE/);
   assert.match(await readFile(path.join(fontRoot, 'LICENSE-SourceHanSans.txt'), 'utf8'), /SIL OPEN FONT LICENSE/);
   assert.ok(declaredFonts.every((font) => font.isFile() && font.size > 0));
@@ -707,7 +707,7 @@ test('Settings is fixed-height and shares Save across S3, Notes, LLM and Shortcu
   assert.match(settingsDialog, /bindTabButtons\(settingsTabItems, activateTab, 'both'\)/);
   assert.doesNotMatch(settingsDialog, /clearCredentials|Clear Credentials/);
   assert.match(settingsDialog, /notesEditorTheme !== 'light' && notesEditorTheme !== 'dark'/);
-  assert.match(settingsDialog, /return \{ notesFontSize, notesEditorTheme \}/);
+  assert.match(settingsDialog, /return \{ notesFontSize, notesEditorTheme, notesSpellcheck: notesSpellcheckInput\.checked \}/);
   assert.match(settingsDialog, /applyNotesEditorTheme\(preferences\.notesEditorTheme\)/);
   assert.match(settingsDialog, /applyNotesSidebarWidth\(preferences\.notesSidebarWidth\)/);
   assert.match(settingsDialog, /window\.settingsApi\.listLlmModels\(\{/);

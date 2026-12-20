@@ -3394,7 +3394,7 @@ export class NotesRichTextEditor {
       editorProps: {
         attributes: {
           class: 'notes-richtext-editor-content',
-          spellcheck: 'true',
+          spellcheck: 'false',
         },
         handleClick: (_view, _position, event) => {
           const source = event.target;
@@ -3469,6 +3469,10 @@ export class NotesRichTextEditor {
     window.addEventListener('resize', this.handleViewportChange);
     this.updateEmptyState();
     this.updateToolbarState();
+  }
+
+  public setSpellcheck(enabled: boolean): void {
+    this.editor.view.dom.spellcheck = enabled;
   }
 
   public setContent(value: unknown): void {

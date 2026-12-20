@@ -1260,6 +1260,8 @@ class KubernetesPage implements KubernetesPageController {
 
   private onStateChanged(state: KubernetesState): void {
     const previousState = this.state;
+    if (previousState?.connection === 'connecting' && this.pendingContextActivation
+      && this.pendingContextActivation.context !== state.selectedContext) return;
     const hadContextActivationIntent = Boolean(this.pendingContextActivation);
     const contextChanged = previousState !== undefined && previousState.selectedContext !== state.selectedContext;
     const connectionChanged = previousState?.connection !== state.connection;
@@ -1357,12 +1359,15 @@ class KubernetesPage implements KubernetesPageController {
     const message = state.connection === 'connecting'
       ? 'Connecting to Kubernetes…'
       : state.connection === 'reconnecting'
-        ? 'Reconnecting to Kubernetes…'
+        ? state.error ?? 'Kubernetes API unavailable. Retrying…'
         : state.error ?? (state.selectedContext
           ? 'The Kubernetes Context is disconnected.'
           : 'Choose a supported Kubernetes Context to load resources.');
-    this.loadedCount.textContent = message;
-    this.emptyState.textContent = message;
+    const busy = state.connection === 'connecting' || state.connection === 'reconnecting';
+    this.loadedCount.textContent = '';
+    this.emptyState.classList.add('kubernetes-connection-message');
+    this.emptyState.classList.toggle('kubernetes-connecting-message', busy);
+    this.emptyState.textContent = busy ? message.replace(/…$/, '') : message;
     this.emptyState.classList.remove('hidden');
   }
 
@@ -1388,8 +1393,10 @@ class KubernetesPage implements KubernetesPageController {
     const state = this.state;
     this.renderContextMenu();
 
-    this.connectionBadge.textContent = state?.connection ?? 'idle';
+    this.connectionBadge.textContent = state?.connection === 'reconnecting'
+      ? 'unavailable · retrying' : state?.connection ?? 'idle';
     this.connectionBadge.className = `kubernetes-connection kubernetes-connection-${state?.connection ?? 'idle'}`;
+    this.connectionBadge.classList.toggle('hidden', state?.connection === 'connecting');
     const selected = state?.contexts.find((context) => context.name === state.selectedContext);
     const canReconnect = state?.connection === 'disconnected' && Boolean(selected?.supported);
     this.reconnectButton.classList.toggle('hidden', !canReconnect);
@@ -1900,10 +1907,14 @@ class KubernetesPage implements KubernetesPageController {
   }
 
   private async selectContext(context: string): Promise<void> {
+    if (!this.state) return;
     const intent = this.armContextActivation(context);
     this.closeSelectorMenus();
     this.closeDetail();
-    this.clearResourceTable();
+    this.onStateChanged({
+      ...this.state, selectedContext: context, connection: 'connecting', error: undefined,
+      namespaceScope: { mode: 'all', namespaces: [] },
+    });
     try {
       const state = await window.kubernetesApi.selectContext(context);
       if (!this.visible || !this.isCurrentContextActivation(intent)) return;
@@ -1911,6 +1922,9 @@ class KubernetesPage implements KubernetesPageController {
     } catch (error) {
       if (this.isCurrentContextActivation(intent)) {
         this.cancelContextActivation();
+        if (this.state.selectedContext === context) {
+          this.onStateChanged({ ...this.state, connection: 'disconnected', error: toErrorMessage(error) });
+        }
         this.showError(toErrorMessage(error));
       }
     }
@@ -1964,7 +1978,7 @@ class KubernetesPage implements KubernetesPageController {
       this.invalidateNamespaceOptions();
       this.onStateChanged(state);
       if (state.connection !== 'connected' && state.connection !== 'reconnecting' && state.error) {
-        this.showError(state.error);
+        this.renderConnectionListState(state);
       }
     } catch (error) {
       if (this.visible && (!intent || this.isCurrentContextActivation(intent))) {
@@ -2080,13 +2094,11 @@ class KubernetesPage implements KubernetesPageController {
     if (!query) {
       this.snapshot = undefined;
       this.table?.setWindow({ start: 0, end: 0, total: 0, items: [] });
-      this.loadedCount.textContent = this.state?.connection !== 'connected'
-        ? this.state?.connection === 'connecting'
-          ? 'Connecting to Kubernetes…'
-          : this.state?.connection === 'reconnecting'
-            ? 'Reconnecting to Kubernetes…'
-            : this.state?.error ?? 'Choose a supported Kubernetes Context to load resources.'
-        : this.resourceKind === 'custom-resources'
+      if (this.state && this.state.connection !== 'connected') {
+        this.renderConnectionListState(this.state);
+        return;
+      }
+      this.loadedCount.textContent = this.resourceKind === 'custom-resources'
           ? 'Select a discovered Custom Resource definition to load instances.'
           : 'Choose a supported Kubernetes Context to load resources.';
       this.emptyState.textContent = this.loadedCount.textContent;
@@ -4002,6 +4014,7 @@ class KubernetesPage implements KubernetesPageController {
   }
 
   private clearTransientStates(): void {
+    this.emptyState.classList.remove('kubernetes-connecting-message', 'kubernetes-connection-message');
     this.emptyState.classList.add('hidden');
     this.noPermission.classList.add('hidden');
     this.errorState.classList.add('hidden');

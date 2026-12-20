@@ -996,6 +996,7 @@ export interface NotesApi {
 export interface UiPreferences {
   notesFontSize: number;
   notesEditorTheme: 'light' | 'dark';
+  notesSpellcheck?: boolean;
   notesSidebarWidth: number;
   terminal: TerminalPreferences;
 }
@@ -1007,6 +1008,7 @@ export interface TerminalPreferences {
 }
 
 export type UiPreferencesDraft = Pick<UiPreferences, 'notesFontSize' | 'notesEditorTheme'>
+  & Pick<UiPreferences, 'notesSpellcheck'>
   & Partial<Pick<UiPreferences, 'terminal'>>;
 
 export type TriliumImportPhase =
@@ -1203,6 +1205,7 @@ export interface SqlSchemaColumn {
 }
 
 export interface SqlSchemaTable {
+  view?: boolean;
   name: string;
   columns: SqlSchemaColumn[];
 }
@@ -1217,6 +1220,7 @@ export interface SqlDatabaseSchema {
  * transports stay in the main process.
  */
 export interface SqlApi {
+  savedUser(environment: SqlEnvironment): Promise<string>;
   getAuthState(environment: SqlEnvironment): Promise<SqlAuthState>;
   login(input: SqlLoginInput): Promise<SqlAuthState>;
   logout(environment: SqlEnvironment): Promise<SqlAuthState>;

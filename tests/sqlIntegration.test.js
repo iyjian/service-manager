@@ -51,7 +51,8 @@ test('compiled SQL page uses the narrow main-process bridge and Service Manager 
   assert.doesNotMatch(html, /Tips:/);
   assert.match(html, /id="sql-save-action"[^>]*data-action="save"[\s\S]*>Save<\/span><kbd id="sql-save-shortcut">⌘S<\/kbd>/);
   assert.match(html, /id="sql-run-action"[^>]*data-action="run"[\s\S]*>Run<\/span><kbd id="sql-run-shortcut">⌘Enter<\/kbd>/);
-  assert.match(html, /id="sql-login-environment"[^>]*>Production<\/span>\s*<h2 id="sql-login-title">Sign in<\/h2>/);
+  assert.doesNotMatch(html, /id="sql-login-environment"/);
+  assert.match(html, /<h2 id="sql-login-title">Sign in<\/h2>/);
   const loginStart = html.indexOf('<section id="sql-signed-out"');
   const loginEnd = html.indexOf('<div id="sql-workspace"', loginStart);
   assert.ok(loginStart >= 0 && loginEnd > loginStart);

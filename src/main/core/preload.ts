@@ -313,6 +313,7 @@ const proxyApi: ProxyApi = {
 };
 
 const sqlApi: SqlApi = {
+  savedUser: (environment: SqlEnvironment) => ipcRenderer.invoke('sql:saved-user', environment),
   getAuthState: (environment: SqlEnvironment) => ipcRenderer.invoke('sql:auth-state', environment),
   login: (input: SqlLoginInput) => ipcRenderer.invoke('sql:login', input),
   logout: (environment: SqlEnvironment) => ipcRenderer.invoke('sql:logout', environment),
@@ -393,6 +394,10 @@ contextBridge.exposeInMainWorld('notesApi', notesApi);
 contextBridge.exposeInMainWorld('settingsApi', settingsApi);
 contextBridge.exposeInMainWorld('proxyApi', proxyApi);
 contextBridge.exposeInMainWorld('kubernetesApi', kubernetesApi);
+contextBridge.exposeInMainWorld('mysqlPanel', {
+  saveTabs: (json:string) => ipcRenderer.sendSync('mysql:save-tabs',json),
+  run: (action: string, value?: string | Record<string,string>, page?: number) => ipcRenderer.invoke('mysql:run', action, value, page),
+});
 contextBridge.exposeInMainWorld('sqlApi', sqlApi);
 
 contextBridge.exposeInMainWorld('panelWindowApi', {

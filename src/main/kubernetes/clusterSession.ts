@@ -321,7 +321,7 @@ export class ClusterSession {
     this.state = {
       ...this.state,
       connection: isRetry ? 'reconnecting' : 'connecting',
-      error: undefined,
+      error: isRetry ? this.state.error : undefined,
     };
 
     try {

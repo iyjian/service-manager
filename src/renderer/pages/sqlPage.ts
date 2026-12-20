@@ -1,7 +1,7 @@
 import type {
   SqlAuthState,
   SqlDatabaseSchema,
-  SqlEnvironment,
+  SqlEnvironment as RemoteEnvironment,
   SqlExportFormat,
   SqlJsonValue,
   SqlQueryDraft,
@@ -12,6 +12,9 @@ import type {
 } from '../../shared/types';
 import { acceptCompletion, startCompletion } from '@codemirror/autocomplete';
 import { basicSetup, EditorView } from 'codemirror';
+import { setupLogin } from './mysqlLogin.js';
+import { localRecord, localQueries, mysqlExecute, mysqlGrid, type Result } from './mysql.js';
+type SqlEnvironment = RemoteEnvironment | 'mysql';
 import { json } from '@codemirror/lang-json';
 import { indentUnit } from '@codemirror/language';
 import { MySQL, schemaCompletionSource, sql } from '@codemirror/lang-sql';
@@ -178,7 +181,7 @@ interface SqlQueryTab {
 }
 
 interface SqlEnvironmentState {
-  auth?: SqlAuthState;
+  auth?: SqlAuthState | {status:'signed-in'; user?:undefined};
   schema?: SqlDatabaseSchema;
   schemaCompletion?: ReturnType<typeof schemaCompletionSource>;
   records: SqlQueryRecord[];
@@ -813,7 +816,6 @@ class SqlPage {
   private readonly sessionUser = requireElement<HTMLElement>('#sql-session-user');
   private readonly signOutButton = requireElement<HTMLButtonElement>('#sql-sign-out');
   private readonly loginForm = requireElement<HTMLFormElement>('#sql-login-form');
-  private readonly loginEnvironment = requireElement<HTMLElement>('#sql-login-environment');
   private readonly loginUsername = requireElement<HTMLInputElement>('#sql-login-username');
   private readonly loginPassword = requireElement<HTMLInputElement>('#sql-login-password');
   private readonly loginSubmit = requireElement<HTMLButtonElement>('#sql-login-submit');
@@ -860,11 +862,13 @@ class SqlPage {
   private readonly queryWorkspace = requireElement<HTMLElement>('#sql-query-workspace');
   private readonly isMac = /mac/i.test(navigator.platform);
   private readonly states: Record<SqlEnvironment, SqlEnvironmentState> = {
+    mysql: newEnvironmentState(),
     production: newEnvironmentState(),
     development: newEnvironmentState(),
   };
   private readonly contextualSchemaCompletion: ReturnType<typeof schemaCompletionSource> = async (context) => {
     const state = this.currentState();
+    if (this.environment === 'mysql') return state.schemaCompletion?.(context) ?? null;
     if (!state.schema) {
       debugSqlEnum('completion source skipped: schema not loaded', {
         environment: this.environment,
@@ -929,6 +933,19 @@ class SqlPage {
   private readonly editor: EditorView;
   private valueEditor?: EditorView;
   private environment: SqlEnvironment = 'production';
+  private readonly connections = requireElement<HTMLSelectElement>('#sql-connection');
+  private readonly chooser = requireElement<HTMLElement>('#mysql-login');
+  private readonly favorites = setupLogin(this.chooser, (grid,label,index) => this.openMysql(grid,label,index),
+    env => this.openRemote(env), () => {
+      if (this.chooser.dataset.remote) this.back();
+    });
+  private choosing = true;
+  private savedUser = '';
+  private objects: SqlSchemaTable[] = [];
+  private objectName = '';
+  private browseVersion = 0;
+  private browsePage = 0;
+  private mode = 'query';
   private replacingDocument = false;
   private active = false;
   private sidebarPointerId?: number;
@@ -1042,7 +1059,7 @@ class SqlPage {
             if (!tab) return;
             const wasDirty = this.isTabDirty(tab);
             tab.source = normalizeSqlEditorSource(update.state.doc.toString());
-            if (tab.recordId === undefined) this.scheduleUntitledDraftPersistence();
+            if (this.environment === 'mysql' || tab.recordId === undefined) this.scheduleUntitledDraftPersistence();
             if (wasDirty !== this.isTabDirty(tab)) this.renderTabs();
             this.maybeStartSqlContextualCompletion(update);
           }),
@@ -1114,11 +1131,17 @@ class SqlPage {
 
   public show(): void {
     this.active = true;
-    void this.loadEnvironment();
+    if (this.choosing || this.chooser.dataset.remote) {
+      this.favorites.selectDefault();
+      return;
+    }
+    if (this.environment === 'mysql') this.renderAuthenticated();
+    else if (this.signedOutView.classList.contains('hidden')) void this.loadEnvironment();
     window.requestAnimationFrame(() => this.editor.requestMeasure());
   }
 
   public hide(): void {
+    this.saveMysqlTabs();
     this.active = false;
     this.tableEnumPendingPosition = undefined;
     this.closeTableEnumHover();
@@ -1128,6 +1151,18 @@ class SqlPage {
   }
 
   private bindEvents(): void {
+    requireElement('#sql-back').addEventListener('click', () => {
+      if (this.back()) this.favorites.selectDefault();
+    });
+    requireElement('#sql-cancel').addEventListener('click', () => void window.mysqlPanel.run('cancel'));
+    this.connections.onchange = () => {
+      const id = this.connections.value;
+      const auto = !this.workspace.classList.contains('hidden');
+      if (!this.back()) return;
+      if (id === 'production' || id === 'development') this.openRemote(id,auto);
+      else void this.favorites.loadFavorite(Number(id),auto);
+    };
+    this.bindObjects();
     // Close the enum tooltip on any click outside its own DOM so a plain click
     // away (not just a pointer move) dismisses it, matching pointer-exit/Escape.
     document.addEventListener('pointerdown', (event) => {
@@ -1198,7 +1233,7 @@ class SqlPage {
     this.valueDialog.addEventListener('close', () => this.clearValueDialog());
     window.serviceApi.onCloseShortcutRequested(() => this.handleCloseShortcut());
     window.addEventListener('keydown', (event) => {
-      if (!this.active || this.currentState().auth?.status !== 'signed-in') return;
+      if (!this.active || this.choosing || this.workspace.classList.contains('hidden') || this.currentState().auth?.status !== 'signed-in') return;
       if (document.querySelector('dialog[open]')) return;
       if (isSqlSaveShortcut(event, this.isMac)) {
         event.preventDefault();
@@ -1593,7 +1628,20 @@ class SqlPage {
     }, SQL_UNTITLED_DRAFT_PERSIST_DELAY_MS);
   }
 
+  private saveMysqlTabs(): boolean {
+    const state = this.states.mysql;
+    if (this.environment !== 'mysql' || this.choosing || !state.tabs.length) return true;
+    const active = state.tabs.findIndex(tab => tab.key === state.activeTabKey);
+    const tabs = state.tabs.map(({title,source,savedSource,recordId}) => ({title,source,savedSource,recordId}));
+    try {
+      if (window.mysqlPanel.saveTabs(JSON.stringify({active,tabs}))) return true;
+    } catch { /* Keep the editor open if the main process cannot save. */ }
+    toast('Could not save MySQL tabs locally. Keep this window open.', 'error');
+    return false;
+  }
+
   private persistUntitledDrafts(): void {
+    this.saveMysqlTabs();
     if (this.untitledDraftPersistTimer !== undefined) {
       window.clearTimeout(this.untitledDraftPersistTimer);
       this.untitledDraftPersistTimer = undefined;
@@ -1608,6 +1656,230 @@ class SqlPage {
       if (this.untitledDraftPersistWarningShown) return;
       this.untitledDraftPersistWarningShown = true;
       toast('Untitled SQL drafts could not be saved locally.', 'error');
+    }
+  }
+
+  private openRemote(environment: RemoteEnvironment, auto = false): void {
+    this.currentState().loadVersion++;
+    this.loginPassword.value = '';
+    this.choosing = false;
+    this.environment = environment;
+    this.connections.value = environment;
+    this.chooser.style.display = 'none';
+    this.page.classList.remove('hidden');
+    this.renderEnvironmentChrome();
+    this.loginUsername.value = '';
+    this.savedUser = '';
+    this.loginPassword.placeholder = '';
+    this.searchInput.value = '';
+    this.setObjects(this.currentState().schema?.tables ?? []);
+    if (auto) void this.loadEnvironment();
+    else this.renderSignedOut();
+  }
+
+  private openMysql(grid:Result,label:string,index:number): void {
+    this.choosing = false;
+    this.environment = 'mysql';
+    this.states.mysql = newEnvironmentState();
+    this.states.mysql.auth = {status:'signed-in'};
+    if (grid.workspace) {
+      const state = this.states.mysql;
+      state.tabs = grid.workspace.tabs.map(tab => ({...newQueryTab('mysql'),...tab}));
+      state.activeTabKey = state.tabs[grid.workspace.active].key;
+    }
+    this.chooser.style.display = 'none';
+    this.page.classList.remove('hidden');
+    if (index < 0) this.connections.add(new Option(label,'current'));
+    this.connections.value = index < 0 ? 'current' : String(index);
+    this.renderEnvironmentChrome();
+    this.searchInput.value = '';
+    this.setObjects(this.mysqlObjects(grid));
+    this.renderAuthenticated();
+    void this.fetchRecords(false);
+  }
+
+  private mysqlObjects(grid:Result): SqlSchemaTable[] {
+    return grid.rows.flatMap(([name,kind]) => name ? [{name,view:kind === 'VIEW',columns:[]}] : []);
+  }
+
+  private back(): boolean {
+    if (!this.saveMysqlTabs()) {
+      this.connections.value = this.page.dataset.connection ?? '';
+      return false;
+    }
+    this.currentState().loadVersion++;
+    this.choosing = true;
+    requireElement<HTMLInputElement>('#sql-objects input').value = '';
+    this.closeValueDialog();
+    this.closeTableEnumHover();
+    this.loginPassword.value = '';
+    this.objectName = '';
+    this.setMode('query');
+    this.destroyResultTable();
+    this.page.classList.add('hidden');
+    this.chooser.style.display = '';
+    delete this.chooser.dataset.remote;
+    this.chooser.querySelectorAll('nav [aria-pressed=true][data-environment]').forEach(el => el.setAttribute('aria-pressed','false'));
+    if (this.environment === 'mysql') {
+      void window.mysqlPanel.run('disconnect');
+      this.states.mysql = newEnvironmentState();
+    }
+    this.connections.querySelector('option[value=current]')?.remove();
+    return true;
+  }
+
+  private bindObjects(): void {
+    const filter = requireElement<HTMLInputElement>('#sql-objects input');
+    filter.oninput = () => this.drawObjects();
+    const refresh = requireElement<HTMLButtonElement>('#sql-objects button');
+    refresh.onclick = async () => {
+      if (refresh.disabled) return;
+      const state = this.currentState();
+      const version = state.loadVersion;
+      const current = () => state === this.currentState() && version === state.loadVersion && !this.choosing;
+      refresh.disabled = true;
+      refresh.setAttribute('aria-busy','true');
+      const title = refresh.title;
+      refresh.title = 'Refreshing tables and views…';
+      try {
+        if (this.environment !== 'mysql') {
+          await this.fetchSchema(this.environment,version,true,true);
+        } else {
+          const grid = await mysqlGrid('tables');
+          if (!current()) return;
+          this.setObjects(this.mysqlObjects(grid));
+          toast('Tables and views refreshed.', 'success');
+        }
+      } catch (e) {
+        if (current()) toast(toErrorMessage(e),'error');
+      } finally {
+        refresh.disabled = false;
+        refresh.removeAttribute('aria-busy');
+        refresh.title = title;
+      }
+    };
+    for (const b of Array.from(this.page.querySelectorAll<HTMLButtonElement>('[data-view]'))) {
+      b.onclick = () => void this.browse(b.dataset.view!);
+    }
+    const [prev,next] = Array.from(this.page.querySelectorAll<HTMLButtonElement>('#sql-paging button'));
+    prev.onclick = () => void this.browse('content',this.browsePage-1);
+    next.onclick = () => void this.browse('content',this.browsePage+1);
+  }
+
+  private setObjects(objects: SqlSchemaTable[]): void {
+    this.objects = objects;
+    if (this.environment === 'mysql') {
+      this.states.mysql.schemaCompletion = schemaCompletionSource({
+        dialect: MySQL,
+        schema: buildSqlCompletionNamespace({ tables: objects }),
+      });
+    }
+    if (!objects.some(t => t.name === this.objectName)) this.objectName = '';
+    this.drawObjects();
+  }
+
+  private drawObjects(): void {
+    const nav = requireElement<HTMLElement>('#sql-objects nav');
+    const filter = requireElement<HTMLInputElement>('#sql-objects input').value.toLowerCase();
+    nav.replaceChildren();
+    for (const view of [false,true]) {
+      const list = this.objects.filter(t => Boolean(t.view) === view && t.name.toLowerCase().includes(filter));
+      if (!list.length) continue;
+      const group = document.createElement('strong');
+      group.textContent = (view ? 'Views' : 'Tables') + ' (' + list.length + ')';
+      nav.append(group);
+      for (const t of list) {
+        const b = document.createElement('button');
+        b.textContent = b.title = t.name;
+        b.dataset.kind = view ? 'view' : 'table';
+        b.setAttribute('aria-pressed',String(this.objectName === t.name));
+        b.onclick = () => {
+          this.objectName = t.name;
+          nav.querySelector('[aria-pressed=true]')?.setAttribute('aria-pressed','false');
+          b.setAttribute('aria-pressed','true');
+          void this.browse(this.mode === 'query' ? 'content' : this.mode);
+        };
+        nav.append(b);
+      }
+    }
+    this.syncModes();
+  }
+
+  private syncModes(): void {
+    for (const b of Array.from(this.page.querySelectorAll<HTMLButtonElement>('[data-view]'))) {
+      b.disabled = !this.objectName && b.dataset.view !== 'query';
+      b.setAttribute('aria-pressed',String(b.dataset.view === this.mode));
+    }
+    const info = requireElement<HTMLElement>('#sql-objects section');
+    const current = this.objects.find(t => t.name === this.objectName);
+    info.replaceChildren();
+    if (current) {
+      const title = document.createElement('strong');
+      title.textContent = current.name;
+      info.append(title);
+      for (const col of current.columns) {
+        const line = document.createElement('div');
+        line.textContent = col.name + '  ' + (col.dataType ?? '');
+        info.append(line);
+      }
+    }
+  }
+
+  private setMode(mode: string): void {
+    this.browseVersion++;
+    this.mode = mode;
+    this.page.dataset.mode = mode;
+    this.syncModes();
+    requireElement('#sql-paging').classList.toggle('hidden',mode !== 'content');
+  }
+
+  private async browse(mode:string,page=0):Promise<void> {
+    this.setMode(mode);
+    if (mode === 'query') {
+      this.renderResult();
+      requestAnimationFrame(() => this.editor.requestMeasure());
+      return;
+    }
+    const name = '`' + this.objectName.replace(/`/g,'``') + '`';
+    const statements:Record<string,string> = {
+      content:'SELECT * FROM ' + name + ' LIMIT 101 OFFSET ' + page*100,
+      structure:'SHOW FULL COLUMNS FROM ' + name,
+      indexes:'SHOW INDEX FROM ' + name,
+      definition:'SHOW CREATE TABLE ' + name,
+    };
+    const version = this.browseVersion;
+    this.destroyResultTable();
+    this.resultContent.textContent = 'Loading…';
+    this.resultMeta.textContent = this.objectName;
+    this.exportButton.disabled = true;
+    const [prev,next] = Array.from(this.page.querySelectorAll<HTMLButtonElement>('#sql-paging button'));
+    prev.disabled = next.disabled = true;
+    const env = this.environment;
+    requireElement('#sql-cancel').classList.toggle('hidden',env !== 'mysql');
+    try {
+      const response = env === 'mysql' ? await mysqlExecute(statements[mode],mode === 'content' ? 101 : 500)
+        : await window.sqlApi.execute(env,statements[mode],{limit:101});
+      if (version !== this.browseVersion) return;
+      const result = normalizeSqlResult(response.value);
+      this.browsePage = page;
+      prev.disabled = !page;
+      if (result.kind === 'table') {
+        next.disabled = result.rows.length <= 100;
+        if (mode === 'content') result.rows = result.rows.slice(0,100);
+        this.resultMeta.textContent = this.objectName + ' · ' + result.rows.length + ' rows';
+      }
+      requireElement('#sql-paging span').textContent = String(page+1);
+      if (result.kind === 'table') {
+        this.resultTable = new SqlVirtualResultTable({
+          host:this.resultContent, result,
+          onOpenValue:(column,presentation,row) => this.openValueDialog(column,presentation,row),
+          onWindowRendered:() => this.refreshCellOverflowButtons(),
+        });
+      } else this.resultContent.replaceChildren(this.createResultNode(result));
+    } catch(e) {
+      if (version === this.browseVersion) this.resultContent.textContent = toErrorMessage(e);
+    } finally {
+      if (version === this.browseVersion) this.renderBusyState();
     }
   }
 
@@ -1627,11 +1899,10 @@ class SqlPage {
   }
 
   private renderEnvironmentChrome(): void {
-    const label = environmentLabel(this.environment);
+    this.page.dataset.connection = this.connections.value;
     this.page.dataset.environment = this.environment;
     this.productionTab.setAttribute('aria-selected', String(this.environment === 'production'));
     this.developmentTab.setAttribute('aria-selected', String(this.environment === 'development'));
-    this.loginEnvironment.textContent = label;
   }
 
   private setAuthenticatedHeaderVisible(visible: boolean): void {
@@ -1641,6 +1912,7 @@ class SqlPage {
 
   private async loadEnvironment(): Promise<void> {
     const environment = this.environment;
+    if (environment === 'mysql' || this.choosing) return;
     const state = this.states[environment];
     const version = ++state.loadVersion;
     this.renderLoading();
@@ -1683,6 +1955,25 @@ class SqlPage {
   private renderSignedOut(message?: string): void {
     this.closeTableEnumHover();
     this.setAuthenticatedHeaderVisible(false);
+    this.chooser.style.display = '';
+    this.chooser.dataset.remote = this.environment;
+    this.chooser.querySelectorAll<HTMLButtonElement>('nav button').forEach(b =>
+      b.setAttribute('aria-pressed',String(b.dataset.environment === this.environment)));
+    const env = this.environment;
+    const version = this.currentState().loadVersion;
+    this.savedUser = '';
+    this.loginPassword.value = '';
+    this.loginPassword.placeholder = '';
+    this.loginUsername.oninput = () => {
+      this.loginPassword.placeholder = this.savedUser && this.loginUsername.value.trim() === this.savedUser ? '••••••••' : '';
+    };
+    if (env !== 'mysql') void window.sqlApi.savedUser(env).then(user => {
+      if (this.choosing || this.environment !== env || this.currentState().loadVersion !== version ||
+          this.signedOutView.classList.contains('hidden')) return;
+      this.savedUser = user;
+      if (!this.loginUsername.value && !this.loginPassword.value) this.loginUsername.value = user;
+      if (user && user === this.loginUsername.value.trim()) this.loginPassword.placeholder = '••••••••';
+    }).catch(() => { /* Manual sign-in remains available. */ });
     this.loadingView.classList.add('hidden');
     this.workspace.classList.add('hidden');
     this.signedOutView.classList.remove('hidden');
@@ -1699,6 +1990,8 @@ class SqlPage {
   }
 
   private renderAuthenticated(): void {
+    this.chooser.style.display = 'none';
+    delete this.chooser.dataset.remote;
     const state = this.currentState();
     const user = state.auth?.user;
     if (state.tabs.length === 0) this.createNewTab(false);
@@ -1718,8 +2011,13 @@ class SqlPage {
   }
 
   private async login(): Promise<void> {
+    if (this.environment === 'mysql') return;
     const userName = this.loginUsername.value.trim();
     const password = this.loginPassword.value;
+    if (!password && (!userName || userName === this.savedUser)) {
+      await this.loadEnvironment();
+      return;
+    }
     if (!userName || !password) {
       this.renderSignedOut('Enter your username and password.');
       return;
@@ -1734,6 +2032,7 @@ class SqlPage {
       const auth = await window.sqlApi.login({ environment, userName, password });
       if (version !== state.loadVersion) return;
       state.auth = auth;
+      if (this.choosing || environment !== this.environment) return;
       this.renderAuthenticated();
       void this.ensureSchemaLoaded(environment, false);
       await this.fetchRecords(false, environment, version);
@@ -1747,6 +2046,7 @@ class SqlPage {
   }
 
   private async logout(): Promise<void> {
+    if (this.environment === 'mysql') { this.back(); return; }
     const environment = this.environment;
     const state = this.states[environment];
     try {
@@ -1778,7 +2078,7 @@ class SqlPage {
     state.listLoading = true;
     if (environment === this.environment) this.renderBusyState();
     try {
-      const records = await window.sqlApi.listQueries(environment);
+      const records = environment === 'mysql' ? await localQueries('list') : await window.sqlApi.listQueries(environment);
       if (loadVersion !== state.loadVersion) return;
       state.records = sortSqlQueryRecords(records);
       if (environment === this.environment) {
@@ -1789,12 +2089,16 @@ class SqlPage {
       if (environment === this.environment) this.handleOperationError(error, true, environment);
     } finally {
       state.listLoading = false;
-      if (environment === this.environment) this.renderBusyState();
+      if (environment === this.environment && state === this.currentState()) {
+        this.renderBusyState();
+        this.renderRecordList();
+      }
     }
   }
 
   /** Loads a missing schema at most once per environment; callers await the shared flight. */
   private ensureSchemaLoaded(environment: SqlEnvironment, userInitiated: boolean): Promise<void> {
+    if (environment === 'mysql') return Promise.resolve();
     const state = this.states[environment];
     if (state.schema) return Promise.resolve();
     const loadVersion = state.loadVersion;
@@ -1815,13 +2119,19 @@ class SqlPage {
     environment = this.environment,
     loadVersion = this.states[environment].loadVersion,
     userInitiated = false,
+    announce = false,
   ): Promise<void> {
     const state = this.states[environment];
     state.schemaLoading = true;
     try {
+      if (environment === 'mysql') return;
       const schema = await window.sqlApi.getSchema(environment);
       if (loadVersion !== state.loadVersion || schema.environment !== environment) return;
       state.schema = schema;
+      if (!this.choosing && environment === this.environment) {
+        this.setObjects(schema.tables);
+        if (announce) toast('Tables and views refreshed.', 'success');
+      }
       state.schemaCompletion = schemaCompletionSource({
         dialect: MySQL,
         schema: buildSqlCompletionNamespace(schema),
@@ -1912,6 +2222,7 @@ class SqlPage {
   }
 
   private async openRecord(id: number): Promise<void> {
+    if (this.mode !== 'query') void this.browse('query');
     const environment = this.environment;
     const state = this.states[environment];
     const existing = state.tabs.find((tab) => tab.recordId === id);
@@ -1921,7 +2232,7 @@ class SqlPage {
     }
     const version = ++state.recordLoadVersion;
     try {
-      const record = await window.sqlApi.getQuery(environment, id);
+      const record = environment === 'mysql' ? await localRecord('list',id) : await window.sqlApi.getQuery(environment, id);
       if (version !== state.recordLoadVersion) return;
       const openedWhileLoading = state.tabs.find((tab) => tab.recordId === record.id);
       if (openedWhileLoading) {
@@ -1932,6 +2243,7 @@ class SqlPage {
       state.tabs.push(tab);
       state.activeTabKey = tab.key;
       this.upsertRecord(state, record);
+      if (state === this.states.mysql) this.scheduleUntitledDraftPersistence();
       if (environment === this.environment) {
         this.replaceEditorDocument(tab.source);
         this.renderTabs();
@@ -1946,6 +2258,7 @@ class SqlPage {
   }
 
   private createNewTab(focus: boolean): void {
+    if (this.mode !== 'query') this.setMode('query');
     const state = this.currentState();
     const tab = newQueryTab(this.environment);
     state.tabs.push(tab);
@@ -1964,7 +2277,7 @@ class SqlPage {
     const tab = state.tabs.find((item) => item.key === key);
     if (!tab) return;
     state.activeTabKey = key;
-    if (tab.recordId === undefined) this.persistUntitledDrafts();
+    if (this.environment === 'mysql' || tab.recordId === undefined) this.persistUntitledDrafts();
     this.replaceEditorDocument(tab.source);
     this.renderTabs();
     this.renderRecordList();
@@ -2141,7 +2454,9 @@ class SqlPage {
     this.renderTabs();
     this.renderBusyState();
     try {
-      const saved = tab.recordId === undefined
+      const saved = environment === 'mysql'
+        ? await localRecord(wasCreating ? 'create' : 'update',tab.recordId,draft)
+        : tab.recordId === undefined
         ? await window.sqlApi.createQuery(environment, draft)
         : await window.sqlApi.updateQuery(environment, tab.recordId, draft);
       tab.recordId = saved.id;
@@ -2195,7 +2510,7 @@ class SqlPage {
     );
     if (name === null || name === record.name) return;
     try {
-      const updated = await window.sqlApi.renameQuery(environment, record.id, name);
+      const updated = environment === 'mysql' ? await localRecord('rename',record.id,{name}) : await window.sqlApi.renameQuery(environment, record.id, name);
       this.upsertRecord(state, updated);
       for (const tab of state.tabs) {
         if (tab.recordId === updated.id) tab.title = updated.name;
@@ -2230,7 +2545,8 @@ class SqlPage {
     });
     if (!confirmed) return;
     try {
-      await window.sqlApi.deleteQuery(environment, record.id);
+      if (environment === 'mysql') await localQueries('delete',record.id);
+      else await window.sqlApi.deleteQuery(environment, record.id);
       state.records = state.records.filter((item) => item.id !== record.id);
       const activeIndex = state.tabs.findIndex((tab) => tab.key === state.activeTabKey);
       state.tabs = state.tabs.filter((tab) => tab.recordId !== record.id);
@@ -2258,6 +2574,7 @@ class SqlPage {
   }
 
   private async runCurrentStatement(): Promise<void> {
+    if (this.mode !== 'query') { void this.browse('query'); return; }
     const environment = this.environment;
     const tab = this.currentTab();
     if (!tab || tab.executing) return;
@@ -2287,7 +2604,7 @@ class SqlPage {
     this.renderBusyState();
     this.renderResult();
     try {
-      const response = await window.sqlApi.execute(environment, executableSql, {
+      const response = environment === 'mysql' ? await mysqlExecute(executableSql,this.normalizeSelectLimitInput()) : await window.sqlApi.execute(environment, executableSql, {
         limit: this.normalizeSelectLimitInput(),
       });
       if (version !== tab.executionVersion) return;
@@ -2478,6 +2795,7 @@ class SqlPage {
   }
 
   private renderBusyState(): void {
+    requireElement('#sql-cancel').classList.toggle('hidden',this.environment !== 'mysql' || !this.currentTab()?.executing);
     const state = this.currentState();
     const tab = this.currentTab();
     this.refreshButton.disabled = state.listLoading;
@@ -2494,6 +2812,7 @@ class SqlPage {
   }
 
   private renderResult(): void {
+    if (this.mode !== 'query') return;
     this.destroyResultTable();
     const tab = this.currentTab();
     this.exportButton.disabled = tab?.result?.kind !== 'table';
@@ -2757,6 +3076,7 @@ class SqlPage {
   ): { kind: 'edit'; table: string; currentValue: unknown; primaryKey: SqlUpdatePrimaryKey[] }
     | { kind: 'multi' }
     | { kind: 'none' } {
+    if (this.mode !== 'query') return {kind:'none'};
     const statement = this.currentTab()?.executedStatement;
     const schema = this.currentState().schema;
     if (!statement || !schema) return { kind: 'none' };
@@ -2958,7 +3278,8 @@ class SqlPage {
     delete this.valueSqlStatus.dataset.success;
     this.updateSqlExecuteButton();
     try {
-      await window.sqlApi.execute(environment, sql);
+      if (environment === 'mysql') await mysqlExecute(sql);
+      else await window.sqlApi.execute(environment, sql);
       if (generation !== this.valueDialogGeneration || this.valueEditContext !== context) return;
       this.applyExecutedCellValue(context, updatedValue, committedText);
       this.valueSqlExecuted = true;
@@ -3575,7 +3896,7 @@ class SqlPage {
     environment: SqlEnvironment = this.environment,
   ): void {
     const message = toErrorMessage(error);
-    if (/sign in again|sign in to .* first|session expired/i.test(message)) {
+    if (environment !== 'mysql' && /sign in again|sign in to .* first|session expired/i.test(message)) {
       const state = this.states[environment];
       state.auth = {
         environment,
@@ -3598,8 +3919,8 @@ class SqlPage {
     });
     this.sidebarResizer.addEventListener('pointermove', (event) => {
       if (this.sidebarPointerId !== event.pointerId) return;
-      const left = this.workspace.getBoundingClientRect().left;
-      this.applySidebarWidth(clampSqlSidebarWidth(event.clientX - left));
+      const right = this.workspace.getBoundingClientRect().right;
+      this.applySidebarWidth(clampSqlSidebarWidth(right - event.clientX));
     });
     const stop = (event: PointerEvent): void => {
       if (this.sidebarPointerId !== event.pointerId) return;
@@ -3613,7 +3934,7 @@ class SqlPage {
       if (this.sidebarCollapsed) return;
       if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
       event.preventDefault();
-      const delta = event.key === 'ArrowLeft' ? -8 : 8;
+      const delta = event.key === 'ArrowLeft' ? 8 : -8;
       this.applySidebarWidth(clampSqlSidebarWidth(this.sidebarWidth() + delta));
       writeStoredValue(SIDEBAR_WIDTH_KEY, String(this.sidebarWidth()));
     });

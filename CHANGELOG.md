@@ -2,13 +2,47 @@
 
 All notable changes to Service Manager are documented in this file. The newest releases are listed first.
 
-## [0.3.107] - 2026-12-15
+## [0.3.109] - 2026-12-20
 
 ### Added
 - Notes now previews Markdown as you type and reveals syntax when you edit a formatted passage. GitHub alerts appear as colored callouts.
 
 ### Fixed
 - Linked badges no longer show stray Markdown, and remote image placeholders stay within the page when exported.
+
+## [0.3.108] - 2026-12-19
+
+### Changed
+
+- SQL Favorites now has a darker background and a full-height divider separating it from the login form. The form no longer repeats the selected environment.
+- SQL Favorites lists Development first and selects it when the login page opens.
+- Kubernetes now centers connection progress and failures in larger text. The ellipsis blinks only while connecting or retrying.
+
+### Fixed
+
+- Kubernetes now shows the selected context immediately and reports API unavailability during retries.
+- Clicking a red power button now stops a failed service or tunnel and cancels pending tunnel retries.
+- Refreshing SQL tables and views now shows progress and completion feedback while keeping the current filter.
+- Restored table and view name completion for direct MySQL connections, including after refreshing the object list.
+
+## [0.3.107] - 2026-12-19
+
+### Changed
+
+- Spell checking in Notes is off by default, including after upgrades. Enable it for Markdown and rich text in Settings > Notes.
+
+### Fixed
+
+- Text selections remain visible on the active line in service start commands, code notes and SQL JSON values.
+
+### Added
+- Double-click a SQL favorite to sign in or connect directly.
+- MySQL restores open query tabs, unsaved edits and the selected tab when you reconnect. Drafts are encrypted locally for each connection and database.
+- Favorites stays visible alongside the Production and Development sign-in forms so you can switch connections directly.
+- Returning to Production or Development restores the saved username and shows a masked password. MySQL favorites also remember updated passwords after successful sign-in.
+- Choosing Production or Development from Favorites now waits for Sign in. Switching connections from the query workspace tries to sign in automatically. MySQL favorites save passwords with device encryption.
+- SQL now combines Production, Development and MySQL favorites in one connection picker. Browse tables and views on the left, review results below the editor and open saved queries on the right.
+- Connect over TCP/IP, a local socket or SSH and save direct MySQL queries encrypted on this device.
 
 ## [0.3.106] - 2026-12-07
 

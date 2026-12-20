@@ -19,6 +19,7 @@ import type {
 } from '../../shared/types';
 import {
   applyNotesEditorTheme,
+  applyNotesSpellcheck,
   applyNotesFontSize,
   applyNotesSidebarWidth,
   flushNotesPage,
@@ -55,6 +56,7 @@ const testButton = requireElement<HTMLButtonElement>('#settings-test-btn');
 const syncButton = requireElement<HTMLButtonElement>('#settings-sync-btn');
 const notesFontSizeInput = requireElement<HTMLInputElement>('#notes-font-size');
 const notesEditorThemeInput = requireElement<HTMLSelectElement>('#notes-editor-theme');
+const notesSpellcheckInput = requireElement<HTMLInputElement>('#notes-spellcheck');
 const terminalFontInput = requireElement<HTMLInputElement>('#terminal-font-family');
 const terminalSizeInput = requireElement<HTMLInputElement>('#terminal-font-size');
 const terminalThemeInput = requireElement<HTMLSelectElement>('#terminal-theme');
@@ -328,6 +330,7 @@ function updateControls(): void {
   closeButton.disabled = locked;
   notesFontSizeInput.disabled = locked || !uiPreferencesLoaded;
   notesEditorThemeInput.disabled = locked || !uiPreferencesLoaded;
+  notesSpellcheckInput.disabled = locked || !uiPreferencesLoaded;
   for (const input of [terminalFontInput, terminalSizeInput, terminalThemeInput, terminalResetButton]) {
     input.disabled = locked || !uiPreferencesLoaded;
   }
@@ -582,6 +585,8 @@ async function renderSettingsWithAuthoritativeSyncKey(settings: S3SyncSettingsVi
 function renderUiPreferences(preferences: UiPreferences): void {
   notesFontSizeInput.value = String(preferences.notesFontSize);
   notesEditorThemeInput.value = preferences.notesEditorTheme;
+  notesSpellcheckInput.checked = preferences.notesSpellcheck === true;
+  applyNotesSpellcheck(notesSpellcheckInput.checked);
   applyNotesFontSize(preferences.notesFontSize);
   applyNotesEditorTheme(preferences.notesEditorTheme);
   applyNotesSidebarWidth(preferences.notesSidebarWidth);
@@ -699,7 +704,7 @@ function currentUiPreferences(): UiPreferencesDraft {
   if (notesEditorTheme !== 'light' && notesEditorTheme !== 'dark') {
     throw new Error('Notes editor theme is invalid.');
   }
-  return { notesFontSize, notesEditorTheme };
+  return { notesFontSize, notesEditorTheme, notesSpellcheck: notesSpellcheckInput.checked };
 }
 
 function shouldClearNoteShareShortenerApiKey(): boolean {
@@ -1131,6 +1136,8 @@ async function openSettings(): Promise<void> {
   } else {
     notesFontSizeInput.value = String(DEFAULT_NOTES_FONT_SIZE);
     notesEditorThemeInput.value = 'light';
+    notesSpellcheckInput.checked = false;
+    applyNotesSpellcheck(false);
     applyNotesFontSize(DEFAULT_NOTES_FONT_SIZE);
     applyNotesEditorTheme('light');
     renderTerminalPreferences({ ...DEFAULT_TERMINAL_PREFERENCES });
@@ -1193,6 +1200,7 @@ export function registerSettingsDialog(): void {
     .catch(() => {
       applyNotesFontSize(DEFAULT_NOTES_FONT_SIZE);
       applyNotesEditorTheme('light');
+      applyNotesSpellcheck(false);
       applyNotesSidebarWidth(DEFAULT_NOTES_SIDEBAR_WIDTH);
       applyTerminalPreferences();
     });
