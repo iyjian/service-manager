@@ -4911,7 +4911,8 @@
   #sql-back { transform:rotate(180deg); }
   #sql-modes button, #sql-objects button, #sql-paging button { background:transparent; border:0; box-shadow:none; }
   #sql-modes button:enabled, #sql-objects button { cursor:pointer; }
-  #sql-page[data-mode]:not([data-mode=query]) :is(#sql-run-action,#sql-save-action,.sql-select-limit-control) { display:none; }
+  #sql-page[data-mode]:not([data-mode=query]) :is(#sql-run-action,#sql-run-script,#sql-save-action,.sql-select-limit-control) { display:none; }
+  #sql-run-script.hidden { display:none; }
   #sql-sidebar-collapse { transform:rotate(180deg); }
   #sql-query-workspace { grid-column:2; grid-row:1; }
   #sql-modes { display:flex; justify-content:center; gap:1px; background:#e9e9eb; align-items:center; border-bottom:1px solid #ccc; overflow:auto; }

@@ -1030,7 +1030,8 @@ function applyStaticButtonIcons(): void {
 function renderSectionLabel(kind: 'tunnel' | 'service', text: string): string {
   const iconMarkup = renderIcon(kind === 'tunnel' ? 'route' : 'server-cog', { size: 18 });
   return `
-    <span class="host-section-label host-section-label-${kind}">
+    <span class="host-section-label host-section-label-${kind}${kind === 'service' ? ' status-has-tooltip' : ''}"
+      ${kind === 'service' ? 'data-tooltip="Detailed user status&#10;systemctl --user status&#10;&#10;List user services&#10;systemctl --user list-units --type=service"' : ''}>
       <span class="host-section-icon">${iconMarkup}</span>
       <span>${escapeHtml(text)}</span>
     </span>
@@ -3078,13 +3079,15 @@ function showFloatingTooltip(anchor: HTMLElement): void {
   hideFloatingTooltip();
   const tip = document.createElement('div');
   tip.className = 'status-tooltip-floating';
+  if (anchor.classList.contains('host-section-label-service')) tip.style.whiteSpace = 'pre-line';
   tip.textContent = text;
   document.body.appendChild(tip);
   floatingTooltip = tip;
   floatingTooltipAnchor = anchor;
   const rect = anchor.getBoundingClientRect();
-  tip.style.left = `${rect.left}px`;
-  tip.style.top = `${rect.bottom + 6}px`;
+  tip.style.left = `${Math.max(6, Math.min(rect.left, window.innerWidth - tip.offsetWidth - 6))}px`;
+  tip.style.top = `${rect.bottom + tip.offsetHeight + 12 <= window.innerHeight
+    ? rect.bottom + 6 : Math.max(6, rect.top - tip.offsetHeight - 6)}px`;
 }
 
 function hideFloatingTooltip(): void {

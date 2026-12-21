@@ -38,9 +38,9 @@ export async function localRecord(op:string, id?:number, draft?:Partial<SqlQuery
   return record;
 }
 
-export async function mysqlExecute(sql:string, limit = 500):Promise<SqlExecutionResult> {
+export async function mysqlExecute(sql:string, limit = 500, script = false):Promise<SqlExecutionResult> {
   const started = Date.now();
-  const grid = await mysqlGrid('query',sql,limit);
+  const grid = await mysqlGrid(script ? 'script' : 'query',sql,limit);
   const used = new Set<string>();
   const columns = grid.columns.map(name => {
     let unique = name;

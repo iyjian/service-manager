@@ -1,4 +1,5 @@
 import { Client } from 'ssh2';
+import { splitMysqlScript } from './mysqlScript';
 import { createConnection, type Connection } from 'mysql2';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -82,7 +83,7 @@ export function statement(action: string, input: unknown, page: unknown): string
   if (action === 'databases') return 'SHOW DATABASES';
   if (action === 'tables') return 'SHOW FULL TABLES';
   if (typeof input !== 'string' || !input.trim() || input.includes('\0')) throw Error('Invalid input');
-  if (action === 'query' && input.length <= 100000) return input;
+  if ((action === 'query' || action === 'script') && input.length <= 100000) return input;
   if (input.length > 128) throw Error('Invalid table');
   const table = '`' + input.replace(/`/g,'``') + '`';
   switch (action) {
@@ -103,7 +104,8 @@ export interface Grid {
   affected?: number;
 }
 
-export function execute(p: Profile, sql: string, signal: AbortSignal, limit = 500): Promise<Grid> {
+export async function execute(p: Profile, sql: string, signal: AbortSignal, limit = 500, script = false): Promise<Grid> {
+  const statements = script ? splitMysqlScript(sql) : [sql];
   return new Promise((resolve, reject) => {
     const ssh = new Client();
     let db: Connection | undefined;
@@ -122,7 +124,8 @@ export function execute(p: Profile, sql: string, signal: AbortSignal, limit = 50
     }
     function connect(stream?: import('node:stream').Duplex) {
           if (done) return;
-          const grid: Grid = { columns: [], rows: [], more: false };
+          let grid: Grid = { columns: [], rows: [], more: false };
+          let index = 0;
           let bytes = 0;
           try {
             db = createConnection({
@@ -133,25 +136,37 @@ export function execute(p: Profile, sql: string, signal: AbortSignal, limit = 50
               flags: ['-LOCAL_FILES'], connectTimeout: 10000
             });
             db.on('error', () => finish('MySQL connection failed'));
-            db.query(sql)
-              .on('error', (e: any) => finish('MySQL error ' + (Number(e.errno) || '')))
+            const runNext = () => {
+              if (done || !db) return;
+              if (index === statements.length) return finish(grid);
+              db.query(statements[index++])
+              .on('error', (e: any) => finish((script ? 'Statement ' + index + ' of ' + statements.length + ': ' : '') + 'MySQL error ' + (Number(e.errno) || '')))
               .on('fields', fields => {
-                if (Array.isArray(fields)) grid.columns = fields.map(f => f.name);
+                if (Array.isArray(fields)) {
+                  grid = {columns: fields.map(f => f.name), rows: [], more: false};
+                  bytes = 0;
+                }
               })
               .on('result', row => {
                 if (done) return;
                 if (!Array.isArray(row)) {
-                  grid.affected = row.affectedRows;
+                  if (!grid.columns.length) grid.affected = (grid.affected ?? 0) + row.affectedRows;
                   return;
                 }
-                if (grid.rows.length >= limit) return finish({ ...grid, more: true });
+                if (grid.rows.length >= limit) {
+                  if (!script) return finish({ ...grid, more: true });
+                  grid.more = true;
+                  return;
+                }
                 const cells = row.map(v => v == null ? null : Buffer.isBuffer(v) ? '0x' + v.toString('hex')
                   : typeof v === 'object' ? JSON.stringify(v) : String(v));
                 bytes += Buffer.byteLength(JSON.stringify(cells));
                 if (bytes > 8388608) return finish('Result exceeds 8 MiB. Select fewer columns or rows.');
                 grid.rows.push(cells);
               })
-              .on('end', () => finish(grid));
+              .on('end', runNext);
+            };
+            runNext();
           } catch { finish('MySQL setup failed'); }
     }
     if (signal.aborted) return cancel();

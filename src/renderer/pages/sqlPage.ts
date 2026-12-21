@@ -812,6 +812,7 @@ class SqlPage {
   private readonly sessionActions = requireElement<HTMLElement>('#sql-session-actions');
   private readonly selectLimitInput = requireElement<HTMLInputElement>('#sql-select-limit');
   private readonly saveActionButton = requireElement<HTMLButtonElement>('#sql-save-action');
+  private readonly runScriptButton = requireElement<HTMLButtonElement>('#sql-run-script');
   private readonly runActionButton = requireElement<HTMLButtonElement>('#sql-run-action');
   private readonly sessionUser = requireElement<HTMLElement>('#sql-session-user');
   private readonly signOutButton = requireElement<HTMLButtonElement>('#sql-sign-out');
@@ -1184,6 +1185,7 @@ class SqlPage {
     this.selectLimitInput.addEventListener('change', () => this.normalizeSelectLimitInput());
     this.selectLimitInput.addEventListener('blur', () => this.normalizeSelectLimitInput());
     this.saveActionButton.addEventListener('click', () => void this.saveCurrentQuery());
+    this.runScriptButton.addEventListener('click', () => void this.runCurrentStatement(true));
     this.runActionButton.addEventListener('click', () => void this.runCurrentStatement());
     this.loginForm.addEventListener('submit', (event) => {
       event.preventDefault();
@@ -2573,7 +2575,7 @@ class SqlPage {
     state.records = upsertSqlQueryRecord(state.records, record);
   }
 
-  private async runCurrentStatement(): Promise<void> {
+  private async runCurrentStatement(runScript = false): Promise<void> {
     if (this.mode !== 'query') { void this.browse('query'); return; }
     const environment = this.environment;
     const tab = this.currentTab();
@@ -2581,7 +2583,10 @@ class SqlPage {
     const selection = this.editor.state.selection.main;
     const source = normalizeSqlEditorSource(this.editor.state.doc.toString());
     tab.source = source;
-    const resolution = resolveSqlStatement(source, selection.from, selection.to);
+    const script = environment === 'mysql' && (runScript || !selection.empty);
+    const resolution = script
+      ? {ok: true as const, statement: {sql: selection.empty ? source : source.slice(selection.from, selection.to)}}
+      : resolveSqlStatement(source, selection.from, selection.to);
     if (!resolution.ok) {
       toast(resolution.message, 'error');
       return;
@@ -2604,7 +2609,7 @@ class SqlPage {
     this.renderBusyState();
     this.renderResult();
     try {
-      const response = environment === 'mysql' ? await mysqlExecute(executableSql,this.normalizeSelectLimitInput()) : await window.sqlApi.execute(environment, executableSql, {
+      const response = environment === 'mysql' ? await mysqlExecute(executableSql,this.normalizeSelectLimitInput(),script) : await window.sqlApi.execute(environment, executableSql, {
         limit: this.normalizeSelectLimitInput(),
       });
       if (version !== tab.executionVersion) return;
@@ -2803,6 +2808,8 @@ class SqlPage {
     this.selectLimitInput.disabled = state.auth?.status !== 'signed-in' || !tab || tab.executing;
     this.saveActionButton.disabled = state.auth?.status !== 'signed-in' || !tab || tab.saving;
     this.runActionButton.disabled = state.auth?.status !== 'signed-in' || !tab || tab.executing;
+    this.runScriptButton.classList.toggle('hidden', this.environment !== 'mysql');
+    this.runScriptButton.disabled = this.runActionButton.disabled;
   }
 
   private normalizeSelectLimitInput(): number {

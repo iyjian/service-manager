@@ -209,7 +209,8 @@ export function registerMysql(authorized: (sender: WebContents) => boolean): voi
       if (!profile.database && action === 'tables') action = 'databases';
       const grid = await execute(profile, statement(action, value, page), controller.signal,
         action === 'content' ? 100 : action === 'tables' ? 5000 :
-          action === 'query' && Number.isInteger(page) ? Math.min(10000,Math.max(1,Number(page))) : 500);
+          (action === 'query' || action === 'script') && Number.isInteger(page) ? Math.min(10000,Math.max(1,Number(page))) : 500,
+        action === 'script');
       const workspace = opening && profile.database ? await restoreTabs(profile) : undefined;
       if (controller.signal.aborted) return {error:'Cancelled'};
       session.profile = profile;
