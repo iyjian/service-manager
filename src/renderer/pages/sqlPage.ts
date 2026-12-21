@@ -64,6 +64,7 @@ import {
   replaceSqlTemplateParams,
   resolveSqlStatement,
 } from '../models/sqlStatement.js';
+import { nextSqlSort, sortableSelect, type SqlSort } from '../models/sqlServerSort.js';
 import { sqlCurrentStatementHighlight } from '../components/sqlStatementHighlight.js';
 import {
   formatSqlDuration,
@@ -163,6 +164,7 @@ const sqlTableEnumTooltipField = StateField.define<Tooltip | null>({
 });
 
 interface SqlQueryTab {
+  sort?: SqlSort;
   key: string;
   recordId?: number;
   title: string;
@@ -2575,6 +2577,44 @@ class SqlPage {
     state.records = upsertSqlQueryRecord(state.records, record);
   }
 
+  private async sortQueryResult(tab: SqlQueryTab, column: number): Promise<void> {
+    if (tab !== this.currentTab() || tab.executing || !tab.executedStatement || this.mode !== 'query') return;
+    const build = sortableSelect(tab.executedStatement);
+    if (!build) return;
+    const environment = this.environment;
+    const sort = nextSqlSort(tab.sort, column);
+    const sql = sort ? build(sort) : tab.executedStatement;
+    const limit = this.normalizeSelectLimitInput();
+    const left = this.resultContent.scrollLeft;
+    const version = ++tab.executionVersion;
+    tab.executing = true;
+    this.renderBusyState();
+    this.renderResult();
+    try {
+      const response = environment === 'mysql' ? await mysqlExecute(sql, limit)
+        : await window.sqlApi.execute(environment, sql, {limit});
+      if (tab.executionVersion !== version) return;
+      tab.result = normalizeSqlResult(response.value);
+      tab.lastResponseText = jsonText(response.value);
+      tab.durationMs = response.durationMs;
+      tab.executedAt = response.executedAt;
+      tab.sort = sort;
+    } catch (error) {
+      this.handleOperationError(error, true, environment);
+    } finally {
+      if (tab.executionVersion === version) {
+        tab.executing = false;
+        if (this.active && environment === this.environment && tab === this.currentTab()) {
+          this.renderBusyState();
+          if (this.mode === 'query') {
+            this.renderResult();
+            this.resultContent.scrollLeft = left;
+          }
+        }
+      }
+    }
+  }
+
   private async runCurrentStatement(runScript = false): Promise<void> {
     if (this.mode !== 'query') { void this.browse('query'); return; }
     const environment = this.environment;
@@ -2603,6 +2643,7 @@ class SqlPage {
     tab.resultError = undefined;
     tab.lastResponseText = '';
     tab.executedStatement = undefined;
+    tab.sort = undefined;
     tab.executedAt = undefined;
     tab.durationMs = undefined;
     this.renderTabs();
@@ -2859,6 +2900,9 @@ class SqlPage {
       this.resultTable = new SqlVirtualResultTable({
         host: this.resultContent,
         result: tab.result,
+        sort: tab.sort,
+        onSort: tab.executedStatement && sortableSelect(tab.executedStatement)
+          ? column => void this.sortQueryResult(tab, column) : undefined,
         onOpenValue: (column, presentation, row) => this.openValueDialog(column, presentation, row),
         onWindowRendered: () => this.refreshCellOverflowButtons(),
       });

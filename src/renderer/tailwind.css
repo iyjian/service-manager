@@ -5581,6 +5581,16 @@
     @apply whitespace-nowrap border-b border-r border-zinc-100 bg-white px-3 py-1.5 align-middle font-medium text-black;
   }
 
+  .sql-sort-label {
+    @apply relative cursor-pointer pr-4;
+  }
+  .sql-sort-label::after {
+    content: attr(data-arrow);
+    @apply absolute right-0 text-blue-600;
+  }
+  th[aria-sort="none"] .sql-sort-label::after { @apply text-zinc-400; }
+  .sql-sort-label:hover { @apply text-blue-600; }
+
   .sql-result-column-name {
     @apply block max-w-[320px] truncate;
   }

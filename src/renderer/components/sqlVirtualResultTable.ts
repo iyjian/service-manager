@@ -20,6 +20,8 @@ const SQL_RESULT_RESIZE_MAX_WIDTH = 1000;
 type SqlTableResult = Extract<SqlDisplayResult, { kind: 'table' }>;
 
 export interface SqlVirtualResultTableOptions {
+  sort?: import('../models/sqlServerSort.js').SqlSort;
+  onSort?: (column: number) => void;
   host: HTMLElement;
   result: SqlTableResult;
   onOpenValue: (
@@ -82,6 +84,25 @@ export class SqlVirtualResultTable {
       label.className = 'sql-result-column-name';
       label.textContent = column;
       label.title = column;
+      if (options.onSort) {
+        const direction = options.sort?.column === columnIndex ? options.sort.direction : undefined;
+        const action = direction === 'ASC' ? 'Sort descending' : direction ? 'Restore original order' : 'Sort ascending';
+        cell.setAttribute('aria-sort', direction === 'ASC' ? 'ascending' : direction ? 'descending' : 'none');
+        label.title = action + ' on server';
+        label.tabIndex = 0;
+        label.setAttribute('role', 'button');
+        label.setAttribute('aria-label', column + ' · ' + action);
+        label.classList.add('sql-sort-label');
+        label.dataset.arrow = direction === 'ASC' ? '↑' : direction ? '↓' : '↕';
+        cell.addEventListener('click', event => {
+          if (event.target !== resizer) options.onSort?.(columnIndex);
+        });
+        label.addEventListener('keydown', event => {
+          if (event.key !== 'Enter' && event.key !== ' ') return;
+          event.preventDefault();
+          options.onSort?.(columnIndex);
+        });
+      }
       const resizer = document.createElement('span');
       resizer.className = 'sql-result-col-resizer';
       resizer.setAttribute('aria-hidden', 'true');

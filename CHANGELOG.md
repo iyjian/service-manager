@@ -5,6 +5,7 @@ All notable changes to Service Manager are documented in this file. The newest r
 ## [0.3.113] - 2026-12-21
 
 ### Added
+- Click a SELECT result column to sort on the server before the row limit, reverse the order, or restore the original query.
 - Hover over Services in Hosts to see systemd commands for user status and service listings.
 - Direct MySQL connections can run scripts and selected statements in one session, including stored procedures with DELIMITER.
 
