@@ -849,7 +849,8 @@ textarea {
 .excalidraw-dialog-actions {
   position: absolute;
   z-index: 10;
-  top: 12px;
+  /* Keep Excalidraw's top-right controls visible underneath the dialog actions. */
+  top: 72px;
   right: 16px;
   display: flex;
   align-items: center;
