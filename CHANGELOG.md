@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.116] - 2026-12-23
+
+### Fixed
+
+- Restored error reporting for the desktop application after the Sentry project was recreated.
+
 All notable changes to Service Manager are documented in this file. The newest releases are listed first.
 
 ## [0.3.114] - 2026-12-23

@@ -6,7 +6,7 @@ import {
   sanitizeSentryEvent,
 } from '../../shared/sentryPrivacy';
 
-const SENTRY_DSN = 'https://aa1d0f984487e9599bdca218d137794a@o209654.ingest.us.sentry.io/4511762598002688';
+const SENTRY_DSN = 'https://aec938504df1194cd513fa3c715b26ef@o209654.ingest.us.sentry.io/4512651009785856';
 
 Sentry.init({
   dsn: SENTRY_DSN,
