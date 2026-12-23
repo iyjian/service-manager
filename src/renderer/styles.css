@@ -836,3 +836,85 @@ textarea {
   background: var(--color-accent-fg);
   clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0%, 43% 62%);
 }
+
+/* Fullscreen Excalidraw drawing dialog (Notes rich text /excalidraw) */
+.excalidraw-dialog-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 1200;
+  display: flex;
+  flex-direction: column;
+  background: #ffffff;
+}
+.excalidraw-dialog-actions {
+  position: absolute;
+  z-index: 10;
+  /* Keep Excalidraw's top-right controls visible underneath the dialog actions. */
+  top: 72px;
+  right: 16px;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.excalidraw-dialog-actions > * { pointer-events: auto; }
+.excalidraw-dialog-actions .service-manager-excalidraw-cancel,
+.excalidraw-dialog-actions .service-manager-excalidraw-save {
+  position: relative;
+  transform: none;
+  box-shadow: none !important;
+  outline: none !important;
+  filter: none !important;
+  background-image: none !important;
+}
+.excalidraw-dialog-actions .service-manager-excalidraw-cancel::before,
+.excalidraw-dialog-actions .service-manager-excalidraw-cancel::after,
+.excalidraw-dialog-actions .service-manager-excalidraw-save::before,
+.excalidraw-dialog-actions .service-manager-excalidraw-save::after {
+  display: none !important;
+  content: none !important;
+}
+.excalidraw-dialog-title {
+  font-weight: 600;
+  font-size: 14px;
+}
+.excalidraw-dialog-hint {
+  flex: 1;
+  min-width: 0;
+  color: var(--color-text-muted, #8a8a8a);
+  font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.service-manager-excalidraw-cancel,
+.service-manager-excalidraw-save {
+  flex: 0 0 auto;
+  border: 1px solid var(--color-border-strong, #d0d0d5);
+  border-radius: 8px;
+  background: var(--color-bg-surface);
+  color: var(--color-text, #1e1e1e);
+  padding: 6px 14px;
+  font-size: 13px;
+  cursor: pointer;
+}
+.service-manager-excalidraw-cancel:hover { background: var(--color-bg-hover, #f1f0ff); }
+.service-manager-excalidraw-save:disabled { opacity: 0.6; cursor: default; }
+.service-manager-excalidraw-save {
+  background: #6965db;
+  border-color: #6965db;
+  color: #ffffff;
+}
+.service-manager-excalidraw-save:hover { background: #5753c9; }
+.excalidraw-dialog-canvas {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+}
+.excalidraw-dialog-canvas .excalidraw {
+  height: 100%;
+}
+/* The official library browse/install round-trip is bridged through a dedicated
+   Electron window (see excalidrawLibraryBridge), so the library sidebar stays
+   available. Only the dead external "Excalidraw links" menu group is removed. */

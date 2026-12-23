@@ -958,6 +958,12 @@ export class NotesPage {
           this.attachmentInput.click();
         }
       },
+      onRequestExcalidraw: (position) => {
+        void this.openExcalidrawForInsert(position);
+      },
+      onEditExcalidrawImage: (_reference, bytes, position) => {
+        void this.openExcalidrawForEdit(bytes, position);
+      },
       onAttachmentAction: (action, reference, opener) => {
         void this.runAttachmentAction(action, reference, opener);
       },
@@ -3007,11 +3013,79 @@ export class NotesPage {
     }
   }
 
-  private uploadImageFile(file: File, position?: number): Promise<void> {
-    return this.trackEditorUpload(this.performImageUpload(file, position));
+  private uploadImageFile(file: File, position?: number, isExcalidraw = false): Promise<void> {
+    return this.trackEditorUpload(this.performImageUpload(file, position, isExcalidraw));
   }
 
-  private async performImageUpload(file: File, position?: number): Promise<void> {
+  private async openExcalidrawForInsert(position?: number): Promise<void> {
+    const note = this.selectedNote();
+    if (!note || note.language !== 'richtext') return;
+    const { openExcalidrawDialog } = await import('../components/excalidrawDialog.js');
+    openExcalidrawDialog({
+      onSave: async (blob) => {
+        const file = new File([blob], 'excalidraw-drawing.png', { type: 'image/png' });
+        await this.uploadImageFile(file, position, true);
+      },
+    });
+  }
+
+  private async openExcalidrawForEdit(bytes: Uint8Array, position: number): Promise<void> {
+    const note = this.selectedNote();
+    if (!note || note.language !== 'richtext') return;
+    const { openExcalidrawDialog, restoreExcalidrawScene } = await import('../components/excalidrawDialog.js');
+    let initialData;
+    try {
+      initialData = await restoreExcalidrawScene(bytes);
+    } catch {
+      initialData = null;
+    }
+    if (!initialData) {
+      toast('This image does not contain an editable Excalidraw scene.', 'error');
+      return;
+    }
+    openExcalidrawDialog({
+      initialData,
+      onSave: async (blob) => { await this.replaceExcalidrawImage(blob, position); },
+    });
+  }
+
+  private async replaceExcalidrawImage(blob: Blob, position: number): Promise<void> {
+    const note = this.selectedNote();
+    if (!note || note.language !== 'richtext') return;
+    try {
+      const bytes = new Uint8Array(await blob.arrayBuffer());
+      if (bytes.byteLength < 1 || bytes.byteLength > NOTE_IMAGE_MAX_BYTES) {
+        toast('A Notes image must not exceed 10 MiB.', 'error');
+        return;
+      }
+      const result = await window.notesApi.uploadImage({
+        bytes,
+        mimeType: 'image/png',
+        alt: 'excalidraw-drawing',
+      });
+      if (result.status === 'not-configured') {
+        toast('Configure S3 in Settings before adding images.', 'error');
+        return;
+      }
+      const destination = this.notesById.get(note.id);
+      if (!destination || destination.language !== 'richtext' || this.deletedIds.has(destination.id)) {
+        toast('The drawing was saved, but its Note is no longer available.', 'error');
+        return;
+      }
+      if (this.selectedId !== destination.id) {
+        toast('The drawing was saved, but its Note is no longer open.', 'error');
+        return;
+      }
+      if (!this.richTextEditor.updateImageAt(position, result.reference)) {
+        throw new Error('The drawing could not be updated.');
+      }
+      toast('Drawing updated.', 'success');
+    } catch (error) {
+      toast(`Unable to update drawing: ${toErrorMessage(error)}`, 'error');
+    }
+  }
+
+  private async performImageUpload(file: File, position?: number, isExcalidraw = false): Promise<void> {
     if (this.pageRoot.inert) return;
     if (this.editorUploadTasks.size >= MAX_CONCURRENT_NOTE_ASSET_UPLOADS) {
       toast('Wait for an active Notes upload to finish before adding another file.', 'error');
@@ -3068,6 +3142,9 @@ export class NotesPage {
           : undefined;
         if (!this.richTextEditor.insertImage(result.reference, capturedPosition)) {
           throw new Error('The uploaded image could not be inserted.');
+        }
+        if (isExcalidraw && capturedPosition !== undefined) {
+          this.richTextEditor.setImageDisplayWidthAt(capturedPosition, this.richTextEditor.contentWidth() * 0.75);
         }
       } else {
         destination.content = appendImageToRichTextContent(destination.content, result.reference);

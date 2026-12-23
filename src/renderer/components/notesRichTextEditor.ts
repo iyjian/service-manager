@@ -92,6 +92,8 @@ export interface NotesRichTextEditorOptions {
   onError: (message: string) => void;
   onRequestImage: (file?: File, position?: number) => void;
   onRequestAttachment: (file?: File, position?: number) => void;
+  onRequestExcalidraw: (position?: number) => void;
+  onEditExcalidrawImage: (reference: NoteImageReference, bytes: Uint8Array, position: number) => void;
   onAttachmentAction: (
     action: 'view' | 'download',
     reference: NoteAttachmentReference,
@@ -277,7 +279,8 @@ type EditorIconName =
   | 'code'
   | 'image'
   | 'file'
-  | 'table';
+  | 'table'
+  | 'excalidraw';
 
 interface RichTextBlockItem {
   name: string;
@@ -401,6 +404,7 @@ const EDITOR_ICON_NAMES: Readonly<Record<Exclude<EditorIconName, 'heading1' | 'h
   image: 'image',
   file: 'file',
   table: 'table',
+  excalidraw: 'pencil',
 };
 
 function createEditorIcon(name: EditorIconName): HTMLElement {
@@ -802,6 +806,7 @@ class NotesRichTextSlashMenu {
     private readonly overlayRoot: HTMLElement,
     requestImage: (file?: File, position?: number) => void,
     requestAttachment: (file?: File, position?: number) => void,
+    requestExcalidraw: (position?: number) => void,
   ) {
     this.commandItems = [
       {
@@ -859,6 +864,13 @@ class NotesRichTextSlashMenu {
         run: (editor, range) => {
           editor.chain().focus().deleteRange(range).run();
           window.requestAnimationFrame(() => requestImage(undefined, range.from));
+        },
+      },
+      {
+        title: 'Excalidraw', description: 'Draw a hand-drawn diagram.', searchTerms: ['excalidraw', 'draw', 'diagram', 'whiteboard', 'sketch', '画板', '画图'], icon: 'excalidraw',
+        run: (editor, range) => {
+          editor.chain().focus().deleteRange(range).run();
+          window.requestAnimationFrame(() => requestExcalidraw(range.from));
         },
       },
       {
@@ -2377,6 +2389,7 @@ function createS3ImageNodeView(
   onError: (message: string) => void,
   onLayoutChange: () => void,
   imageLoads: NotesImageLoadCoordinator,
+  onEditExcalidraw: (reference: NoteImageReference, bytes: Uint8Array, position: number) => void,
 ): {
   dom: HTMLElement;
   update: (node: NodeViewRendererProps['node']) => boolean;
@@ -2407,6 +2420,7 @@ function createS3ImageNodeView(
 
   let node = initialNode;
   let objectUrl: string | undefined;
+  let loadedBytes: Uint8Array | undefined;
   let requestedReferenceKey: string | undefined;
   let loadGeneration = 0;
   let destroyed = false;
@@ -2493,6 +2507,7 @@ function createS3ImageNodeView(
 
     const generation = ++loadGeneration;
     revokeObjectUrl();
+    loadedBytes = undefined;
     showState('loading', 'Loading image…');
 
     let result: NotesImageLoadResult;
@@ -2537,6 +2552,7 @@ function createS3ImageNodeView(
       return;
     }
     objectUrl = nextObjectUrl;
+    loadedBytes = Uint8Array.from(result.bytes);
 
     const image = document.createElement('img');
     image.className = 'notes-richtext-image-content';
@@ -2654,6 +2670,31 @@ function createS3ImageNodeView(
   westHandle.addEventListener('pointerdown', beginResize);
   eastHandle.addEventListener('pointerdown', beginResize);
 
+  // Double-click an Excalidraw drawing (PNG with an embedded scene chunk) to
+  // reopen the fullscreen editor. Regular images ignore the gesture.
+  const handleDblClick = (event: MouseEvent): void => {
+    event.preventDefault();
+    event.stopPropagation();
+    if (destroyed) return;
+    void (async () => {
+      try {
+        const attributes = parseNoteImageNodeAttributes(node.attrs);
+        const { displayWidth: _displayWidth, alignment: _alignment, ...assetReference } = attributes;
+        const reference = parseNoteImageReference(assetReference);
+        const result = loadedBytes ? { status: 'loaded' as const, bytes: loadedBytes } : await imageLoads.load(reference);
+        if (destroyed || result.status !== 'loaded' || !(result.bytes instanceof Uint8Array)) return;
+        const { hasEmbeddedExcalidrawScene } = await import('./excalidrawDialog.js');
+        if (!hasEmbeddedExcalidrawScene(result.bytes)) return;
+        const position = getPos();
+        if (typeof position !== 'number') return;
+        onEditExcalidraw(reference, result.bytes, position);
+      } catch {
+        // A failed re-edit attempt must never break ordinary image display.
+      }
+    })();
+  };
+  dom.addEventListener('dblclick', handleDblClick);
+
   const stopObserving = imageLoads.observe(dom, () => {
     if (destroyed) return;
     visible = true;
@@ -2675,8 +2716,9 @@ function createS3ImageNodeView(
       finishResize(false);
       dom.classList.remove('ProseMirror-selectednode');
     },
-    stopEvent: (event) => event.target instanceof globalThis.Node
-      && (westHandle.contains(event.target) || eastHandle.contains(event.target)),
+    stopEvent: (event) => (event.type === 'dblclick' && event.target instanceof globalThis.Node && dom.contains(event.target))
+      || (event.target instanceof globalThis.Node
+        && (westHandle.contains(event.target) || eastHandle.contains(event.target))),
     ignoreMutation: () => true,
     destroy(): void {
       finishResize(false);
@@ -2684,6 +2726,7 @@ function createS3ImageNodeView(
       loadGeneration += 1;
       westHandle.removeEventListener('pointerdown', beginResize);
       eastHandle.removeEventListener('pointerdown', beginResize);
+      dom.removeEventListener('dblclick', handleDblClick);
       stopObserving();
       revokeObjectUrl();
       dom.replaceChildren();
@@ -2697,6 +2740,7 @@ function createS3ImageExtension(
   imageLoads?: NotesImageLoadCoordinator,
   importImages?: readonly NoteImageNodeAttributes[],
   importToken?: string,
+  onEditExcalidraw?: (reference: NoteImageReference, bytes: Uint8Array, position: number) => void,
 ) {
   return Image.extend({
     name: 's3Image',
@@ -2762,6 +2806,7 @@ function createS3ImageExtension(
         onError,
         onLayoutChange,
         imageLoads,
+        onEditExcalidraw ?? (() => undefined),
       );
     },
   });
@@ -2954,6 +2999,7 @@ function createNotesRichTextExtensions(
   importImages?: readonly NoteImageNodeAttributes[],
   importToken?: string,
   imageLoads?: NotesImageLoadCoordinator,
+  onEditExcalidraw?: (reference: NoteImageReference, bytes: Uint8Array, position: number) => void,
 ): Extensions {
   return [StarterKit.configure({
     codeBlock: false,
@@ -2990,7 +3036,7 @@ function createNotesRichTextExtensions(
   createTaskListExtension(),
   createTaskItemExtension(),
   notesRichTextFindExtension,
-  createS3ImageExtension(onError, onLayoutChange, imageLoads, importImages, importToken),
+  createS3ImageExtension(onError, onLayoutChange, imageLoads, importImages, importToken, onEditExcalidraw),
   createS3AttachmentExtension(onError, onAttachmentAction)];
 }
 
@@ -3368,6 +3414,10 @@ export class NotesRichTextEditor {
   private restoringCanonicalContent = false;
   private viewSyncFrame?: number;
 
+  public contentWidth(): number {
+    return this.host.clientWidth;
+  }
+
   public constructor(options: NotesRichTextEditorOptions) {
     this.toolbar = options.toolbar;
     this.host = options.host;
@@ -3389,6 +3439,7 @@ export class NotesRichTextEditor {
         undefined,
         undefined,
         this.imageLoads,
+        options.onEditExcalidrawImage,
       ),
       injectCSS: false,
       editorProps: {
@@ -3453,6 +3504,7 @@ export class NotesRichTextEditor {
       this.overlayRoot,
       options.onRequestImage,
       options.onRequestAttachment,
+      options.onRequestExcalidraw,
     );
     this.blockHandle = new NotesRichTextBlockHandle(this.editor, this.overlayRoot, this.slashMenu);
     this.bubbleMenu = new NotesRichTextBubbleMenu(
@@ -3586,6 +3638,33 @@ export class NotesRichTextEditor {
       : this.editor.chain().focus().insertContent(content).run();
     this.updateToolbarState();
     return inserted;
+  }
+
+  public setImageDisplayWidthAt(position: number, displayWidth: number): boolean {
+    const node = this.editor.state.doc.nodeAt(position);
+    if (!node || node.type.name !== 's3Image') return false;
+    const width = Math.min(RICH_TEXT_LIMITS.imageDimension, Math.max(RICH_TEXT_IMAGE_MIN_DISPLAY_WIDTH, Math.round(displayWidth)));
+    this.editor.view.dispatch(this.editor.state.tr.setNodeMarkup(position, undefined, { ...node.attrs, displayWidth: width }));
+    return true;
+  }
+
+  /** Replaces an existing s3Image node in place, keeping layout attributes. */
+  public updateImageAt(position: number, value: NoteImageReference): boolean {
+    let reference: NoteImageReference;
+    try {
+      reference = parseNoteImageReference(value);
+    } catch (error) {
+      safelyReport(this.onError, error instanceof Error ? error.message : 'The embedded image reference is invalid.');
+      return false;
+    }
+    const node = this.editor.state.doc.nodeAt(position);
+    if (!node || node.type.name !== 's3Image') return false;
+    const updated = this.editor.chain().focus().command(({ tr }) => {
+      tr.setNodeMarkup(position, undefined, { ...node.attrs, ...reference });
+      return true;
+    }).run();
+    this.updateToolbarState();
+    return updated;
   }
 
   public insertAttachment(value: NoteAttachmentReference, position?: number): boolean {

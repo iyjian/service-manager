@@ -2,6 +2,15 @@
 
 All notable changes to Service Manager are documented in this file. The newest releases are listed first.
 
+## [0.3.114] - 2026-12-23
+
+### Added
+- Notes rich text now supports editable Excalidraw drawings from the `/excalidraw` command, including double-click editing and library installation.
+
+### Fixed
+- Improved drawing and library loading safety, cancellation, and image re-edit behavior.
+- Restored Excalidraw's native toolbar, help hint, library sidebar, and canvas drag interactions in Notes.
+
 ## [0.3.113] - 2026-12-21
 
 ### Added
@@ -834,3 +843,9 @@ All notable changes to Service Manager are documented in this file. The newest r
 ### Added
 - The first release of Service Manager: manage remote servers over SSH, including hosts, jump chains, tunnels, and services with live status and logs.
 - Automatic updates and CI/CD packaging.
+## [0.3.114] - 2026-12-23
+
+### Fixed
+
+- Fixed Excalidraw editing controls overlapping the save and exit actions.
+

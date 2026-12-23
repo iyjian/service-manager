@@ -1410,6 +1410,12 @@ export interface ProxyApi {
   onProxyTrafficChanged: (listener: (traffic: ProxyTraffic | null) => void) => () => void;
 }
 
+export interface ExcalidrawLibraryInstall {
+  libraryUrl: string;
+  token: string | null;
+  bytes: Uint8Array;
+}
+
 export interface ServiceApi {
   openSshTerminal: (hostId: string, id: string) => Promise<SshTerminalState>;
   openLocalTerminal: (id: string) => Promise<LocalTerminalState>;
@@ -1446,6 +1452,8 @@ export interface ServiceApi {
   getChangelog: () => Promise<ChangelogView>;
   markChangelogSeen: () => Promise<void>;
   openExternal: (url: string) => Promise<void>;
+  excalidrawBrowseLibraries: (url: string) => Promise<boolean>;
+  onExcalidrawLibraryInstall: (listener: (payload: ExcalidrawLibraryInstall) => void) => () => void;
   readClipboardText: () => Promise<string>;
   writeClipboardText: (text: string) => Promise<void>;
   confirmAction: (options: ConfirmDialogOptions) => Promise<boolean>;

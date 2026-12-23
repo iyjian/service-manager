@@ -57,6 +57,15 @@ const legacyModeSpecifiers = Object.freeze([
   '@codemirror/legacy-modes/mode/sql',
 ]);
 const dtSqlParserSpecifier = './vendor/dt-sql-parser/parser/mysql/index.js';
+// React 19 and Excalidraw are vendored as browser ESM by build-excalidraw-vendor.cjs
+// (React ships CommonJS only; Excalidraw's bundle externalizes React).
+const excalidrawVendorImports = Object.freeze({
+  react: './vendor/react.js',
+  'react/jsx-runtime': './vendor/react-jsx-runtime.js',
+  'react-dom': './vendor/react-dom.js',
+  'react-dom/client': './vendor/react-dom-client.js',
+  '@excalidraw/excalidraw': './vendor/excalidraw.js',
+});
 
 function readPackage(packageRoot) {
   return JSON.parse(readFileSync(join(packageRoot, 'package.json'), 'utf8'));
@@ -551,6 +560,9 @@ function copyRendererHtml(imports) {
   const importMapPattern = /<script type="importmap">[\s\S]*?<\/script>/;
   if (!importMapPattern.test(source)) {
     throw new Error('Renderer HTML is missing its browser import-map placeholder');
+  }
+  for (const [specifier, target] of Object.entries(excalidrawVendorImports)) {
+    imports.set(specifier, target);
   }
 
   const sortedImports = Object.fromEntries([...imports].sort(([left], [right]) => compareNames(left, right)));
