@@ -6,6 +6,10 @@ on:
       - main
   workflow_dispatch:
     inputs:
+      use_mac_mini:
+        description: 'Use the service-manager Mac mini for this main branch build'
+        type: boolean
+        default: false
       recovery_commit:
         description: 'Optional full version-bump commit SHA to resume without incrementing the version'
         required: false
@@ -46,11 +50,14 @@ jobs:
 
   build_mac:
     needs: bump_version
-    runs-on: macos-latest
+    permissions:
+      contents: read
+    runs-on: ${{ github.ref == 'refs/heads/main' && inputs.use_mac_mini && 'service-manager-mac-mini' || 'macos-latest' }}
     steps:
       - name: Checkout tagged commit
         uses: actions/checkout@v6
         with:
+          persist-credentials: false
           ref: ${{ needs.bump_version.outputs.commit_sha }}
 
       - name: Setup pnpm
