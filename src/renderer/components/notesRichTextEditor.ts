@@ -3414,6 +3414,10 @@ export class NotesRichTextEditor {
   private restoringCanonicalContent = false;
   private viewSyncFrame?: number;
 
+  public contentWidth(): number {
+    return this.host.clientWidth;
+  }
+
   public constructor(options: NotesRichTextEditorOptions) {
     this.toolbar = options.toolbar;
     this.host = options.host;
@@ -3634,6 +3638,14 @@ export class NotesRichTextEditor {
       : this.editor.chain().focus().insertContent(content).run();
     this.updateToolbarState();
     return inserted;
+  }
+
+  public setImageDisplayWidthAt(position: number, displayWidth: number): boolean {
+    const node = this.editor.state.doc.nodeAt(position);
+    if (!node || node.type.name !== 's3Image') return false;
+    const width = Math.min(RICH_TEXT_LIMITS.imageDimension, Math.max(RICH_TEXT_IMAGE_MIN_DISPLAY_WIDTH, Math.round(displayWidth)));
+    this.editor.view.dispatch(this.editor.state.tr.setNodeMarkup(position, undefined, { ...node.attrs, displayWidth: width }));
+    return true;
   }
 
   /** Replaces an existing s3Image node in place, keeping layout attributes. */

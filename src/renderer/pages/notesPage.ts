@@ -3013,8 +3013,8 @@ export class NotesPage {
     }
   }
 
-  private uploadImageFile(file: File, position?: number): Promise<void> {
-    return this.trackEditorUpload(this.performImageUpload(file, position));
+  private uploadImageFile(file: File, position?: number, isExcalidraw = false): Promise<void> {
+    return this.trackEditorUpload(this.performImageUpload(file, position, isExcalidraw));
   }
 
   private async openExcalidrawForInsert(position?: number): Promise<void> {
@@ -3024,7 +3024,7 @@ export class NotesPage {
     openExcalidrawDialog({
       onSave: async (blob) => {
         const file = new File([blob], 'excalidraw-drawing.png', { type: 'image/png' });
-        await this.uploadImageFile(file, position);
+        await this.uploadImageFile(file, position, true);
       },
     });
   }
@@ -3085,7 +3085,7 @@ export class NotesPage {
     }
   }
 
-  private async performImageUpload(file: File, position?: number): Promise<void> {
+  private async performImageUpload(file: File, position?: number, isExcalidraw = false): Promise<void> {
     if (this.pageRoot.inert) return;
     if (this.editorUploadTasks.size >= MAX_CONCURRENT_NOTE_ASSET_UPLOADS) {
       toast('Wait for an active Notes upload to finish before adding another file.', 'error');
@@ -3142,6 +3142,9 @@ export class NotesPage {
           : undefined;
         if (!this.richTextEditor.insertImage(result.reference, capturedPosition)) {
           throw new Error('The uploaded image could not be inserted.');
+        }
+        if (isExcalidraw && capturedPosition !== undefined) {
+          this.richTextEditor.setImageDisplayWidthAt(capturedPosition, this.richTextEditor.contentWidth() * 0.75);
         }
       } else {
         destination.content = appendImageToRichTextContent(destination.content, result.reference);
