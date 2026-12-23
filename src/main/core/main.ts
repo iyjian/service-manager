@@ -142,6 +142,7 @@ import {
   UserDataInstanceLockError,
   type UserDataInstanceLock,
 } from './userDataInstanceLock';
+import { registerExcalidrawLibraryBridge } from './excalidrawLibraryBridge';
 import {
   createS3SharedAppData,
   stageS3SharedAppDataForLocalApply,
@@ -2684,6 +2685,7 @@ function registerIpcHandlers(): void {
     }
     await shell.openExternal(parsed.toString());
   });
+  registerExcalidrawLibraryBridge();
 
   ipcMain.handle(IPC_CHANNELS.readClipboardText, async () => {
     return clipboard.readText();

@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type {
+  ExcalidrawLibraryInstall,
   HostDraft,
   Note,
   NoteDraft,
@@ -116,6 +117,14 @@ const api: ServiceApi = {
   getChangelog: () => ipcRenderer.invoke('changelog:get'),
   markChangelogSeen: () => ipcRenderer.invoke('changelog:mark-seen'),
   openExternal: (url: string) => ipcRenderer.invoke('app:open-external', url),
+  excalidrawBrowseLibraries: (url: string) => ipcRenderer.invoke('excalidraw:library-browse', url),
+  onExcalidrawLibraryInstall: (listener) => {
+    const wrapped = (_event: Electron.IpcRendererEvent, payload: ExcalidrawLibraryInstall): void => {
+      listener(payload);
+    };
+    ipcRenderer.on('excalidraw:library-install', wrapped);
+    return () => ipcRenderer.removeListener('excalidraw:library-install', wrapped);
+  },
   readClipboardText: () => ipcRenderer.invoke('clipboard:read-text'),
   writeClipboardText: (text: string) => ipcRenderer.invoke('clipboard:write-text', text),
   confirmAction: (options) => ipcRenderer.invoke('dialog:confirm', options),

@@ -2,6 +2,15 @@
 
 All notable changes to Service Manager are documented in this file. The newest releases are listed first.
 
+## [0.3.114] - 2026-12-23
+
+### Added
+- Notes rich text now supports editable Excalidraw drawings from the `/excalidraw` command, including double-click editing and library installation.
+
+### Fixed
+- Improved drawing and library loading safety, cancellation, and image re-edit behavior.
+- Restored Excalidraw's native toolbar, help hint, library sidebar, and canvas drag interactions in Notes.
+
 ## [0.3.113] - 2026-12-21
 
 ### Added

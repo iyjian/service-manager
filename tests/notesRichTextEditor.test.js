@@ -231,6 +231,7 @@ test('rich text provides the requested Novel-style slash blocks without embeds o
     'Code',
     'Table',
     'Image',
+    'Excalidraw',
     'File',
   ];
   assert.deepEqual(
@@ -238,6 +239,8 @@ test('rich text provides the requested Novel-style slash blocks without embeds o
     expectedTitles,
   );
   assert.doesNotMatch(slashSource, /feedback|youtube|twitter|ask\s*ai/i);
+  assert.match(slashSource, /title: 'Excalidraw',[\s\S]*?searchTerms: \['excalidraw', 'draw', 'diagram', 'whiteboard', 'sketch', '画板', '画图'\],[\s\S]*?icon: 'excalidraw'/);
+  assert.match(slashSource, /title: 'Excalidraw',[\s\S]*?window\.requestAnimationFrame\(\(\) => requestExcalidraw\(range\.from\)\)/);
   assert.match(slashSource, /title: 'Heading 4',[\s\S]*?searchTerms: \['h4', 'heading4', 'compact'\],[\s\S]*?setHeading\(\{ level: 4 \}\)/);
   assert.match(styles, /\.notes-richtext-content \.ProseMirror h4 \{[^}]*font-size: 1\.1111111em;[^}]*font-weight: 600;/s);
   assert.match(slashSource, /title: 'File',[\s\S]*?searchTerms: \['attachment', 'upload', 'document'\],[\s\S]*?icon: 'file'/);
